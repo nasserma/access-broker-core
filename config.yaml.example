@@ -1,0 +1,73 @@
+# access-broker-core: the `auto:` block (v0.5.0)
+#
+# The core has no runtime config file of its own: each broker carries
+# config.yaml and parses it with its own strict loader (an unknown key at
+# any level refuses the start). This file shows the one block the core
+# parses for every broker, `auto:`, so an owner can read the shape in one
+# place. Operation names, backends and accounts below are EXAMPLES: a
+# class may list only operations the broker registered, and a name the
+# broker does not know refuses the start.
+#
+# Design note: review/autoClassesDesignNote-2026-12-25.md (RULED).
+#
+# What a class does: a request inside a class runs without a card when it
+# is not on the always-ask floor, the class's conditions clear, and the
+# decision model (when one is configured) scores it below the threshold.
+# Everything else produces the same card as before.
+
+# The block ships ON for an adopting broker: absent, the broker's own
+# default class table applies. To return the broker to per-request
+# behaviour, write the literal:
+#
+# auto: off
+
+auto:
+  enabled: true            # false (validated like true, then off)
+  threshold: 0.2          # clear below this score, ask at or above it
+
+  # `classes` REPLACES the broker's default table. Omit it to keep the
+  # defaults. A class lists operations the broker registered, on ONE
+  # backend and account, inside ONE resource scope (component prefix).
+  # A floor operation (delete, trash, grant, approve, revoke, credential,
+  # secret, token, key, lock, door, alarm, email, sudo, shell, exec,
+  # command, script, run) or a credential/secret resource path in a
+  # class refuses the start.
+  classes:
+    - name: data_write                      # lowercase [a-z0-9_]
+      enabled: true                         # per-class opt-out (false: validated, then inactive)
+      backend: webdav                       # a backend the broker registered
+      account: main                         # one account (single-owner posture)
+      resource: Work/Projects               # the scope; an empty scope refuses the start
+      ops:                                  # at least one registered operation
+        - file.mkdir
+        - file.upload
+        - file.move
+        - file.rename
+      conditions:                           # request facts the broker determines; absent = no condition
+        no_overwrite: true                  # the request must not overwrite an existing resource
+        # known_recipient: true             # the recipient must be one this account wrote to before
+        # own_account: true                 # the target must be the owner's own account
+      budget: 50                            # clears per 24 hours (default 50)
+      burst: 10                             # clears per 10 minutes; more asks (default 10)
+
+  # First use of a resource asks, then clears. A card already pending for
+  # the account asks. Neither can be switched off; budgets can only be set.
+
+  # The owner deny list: EXTRA operations and resource patterns that
+  # always ask. It only adds to the floor; nothing here removes from it.
+  floor:
+    ops:                                   # registered operation names that always ask
+      - file.truncate
+    resources:                             # regex, matched on the raw resource
+      - ^Private/
+
+  # The decision model endpoint is never written here: the block names
+  # ENVIRONMENT VARIABLES, and the broker's service environment supplies
+  # the values. Both URL and name set: the model is on. Both unset: the
+  # model is off and classes clear on the deterministic conditions alone
+  # (the boot notice says so). Exactly one set: the start is refused.
+  model:
+    url_env: AUTO_MODEL_URL                 # e.g. the System One endpoint, ending /v1/systemone
+    name_env: AUTO_MODEL_NAME               # e.g. the decision model's name
+    api_key_env: AUTO_MODEL_API_KEY         # unset or empty: no Authorization header (a local endpoint)
+    timeout_seconds: 5                     # one bounded call, 0 < value <= 60

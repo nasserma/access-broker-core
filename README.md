@@ -97,13 +97,24 @@ One repo per broker; no monorepo.
 
 ## Status
 
-v0.4.0 (this tree; the last published tag is v0.1.1 and the
+v0.5.0 (this tree; the last published tag is v0.4.0; the earlier
 v0.2.0/v0.3.0/v0.4.0 releases are cut from the hygiene and app-protocol
 rounds). Two brokers consume it in their suites (groupware verified by
 porting; the data broker consumes the published release). The founding
 compatibility matrix, which records the core version each released
 broker requires, lives in CHANGELOG.md and grows with each broker
 release.
+
+What v0.5.0 adds: auto classes plus a decision model by default (owner
+ruling 2026-12-25). For a broker that adopts the lane, a request inside
+an owner-approved class runs without a card when it is not on the
+always-ask floor, the deterministic conditions clear (budget, burst,
+first use, no pending card, the class's request facts) and the decision
+model, when configured, scores it below 0.2. Everything else produces
+the same card as before. No broker adopts the lane in this release: a
+deployed broker sees no change until it pins v0.5.0 and calls
+`auto.decide()` at its pending boundary. See the `auto` entry under
+"What the core owns", CHANGELOG 0.5.0 and SECURITY.md.
 
 What v0.3.0 changed in the security posture, in one place: agent-supplied
 card text is capped and rendered single-line-by-construction; the
@@ -269,6 +280,46 @@ SECURITY.md.
   rides one bounded line on the approval card. Design note:
   `review/contentScreeningDesignNote-2026-10-01.md`.
 
+- **`auto`** (v0.5.0): auto classes plus a decision model, the lane that
+  clears routine requests without a card (auto-classes design note
+  `review/autoClassesDesignNote-2026-12-25.md`). An adopting broker
+  ships ON with its own default class table; `auto: off` returns it to
+  per-request behaviour byte for byte.
+  - `from_config()` parses the `auto:` block against the broker's own
+    wall registry: class operations must be registered, class scopes are
+    normalized through the wall's resource normalizer, and an unknown
+    key, an unknown condition, an unregistered operation or a floor
+    operation inside a class refuses the start (validate-then-enable: a
+    typo cannot hide behind `enabled: false`).
+  - The FLOOR always asks and outranks class and model: delete, trash
+    and permanent delete; grant, approval and revocation; credentials
+    and secrets; locks, doors and alarms; email; sudo and shell strings;
+    plus an owner deny list that can only add.
+  - `evaluate()` is pure (no I/O, no clock): lane off, request shape,
+    floor, class, normalization, class conditions, pending card, first
+    use, burst, budget — every arm asks.
+  - `decide()` is the broker's one call at the boundary where a GATED
+    request without a grant becomes a pending request. With no model
+    endpoint configured the class clears on the deterministic
+    conditions alone; with an endpoint configured but unreachable, or
+    answering something malformed, or scoring at or above the
+    threshold, the request asks. A clear is spent when decided, and the
+    ledger can be rebuilt from the audit chain after a restart.
+  - The model sees backend, account, resource, operation, an argument
+    summary bounded to 8 KiB, the justification bounded to 512 bytes and
+    the class name. It never sees bulk content, never acts outside a
+    class, and an agent-supplied score is never an input. The endpoint
+    is named by environment variables (`AUTO_MODEL_URL`,
+    `AUTO_MODEL_NAME`, `AUTO_MODEL_API_KEY`); the client is stdlib-only.
+  - A cleared execution is audited as `executed` with reason
+    `auto_granted:<class>` and the optional hashed fields `auto_class`,
+    `auto_policy_sha256`, `auto_model`, `auto_score`.
+  - One boot notice (`render_auto_notice()`,
+    `ApprovalGatewayCore.announce_auto()`) lists the active classes, the
+    floor and the model state. The pending card, the decision grammar
+    and the verbs are unchanged. A class never overrides a
+    content-screen refusal: the screen runs first at the broker.
+
 ## What brokers own
 
 The walls (scope checkers), backend adapters, tool surfaces, config,
@@ -306,6 +357,14 @@ an exemption from it.
    already allowed (per-rule, default block); a model screen, when it
    exists, may only annotate. The screen grants nothing and widens
    nothing.
+8. An auto class is an owner-approved rule, and the rule releases: a
+   request clears without a card only inside a class, off the floor and
+   past every deterministic condition. A decision model, when one is
+   configured, is one more input that fails toward the human (high
+   score, timeout, malformed answer: ask); it never widens a class and
+   an agent-supplied score is never an input. This is the owner's ruling
+   of 2026-12-25 and it supersedes "model judgment annotates, it never
+   releases" as the default for requests inside a class only.
 
 ## Verification model
 
@@ -324,9 +383,11 @@ migration) is in CHANGELOG.md; each broker release extends it.
 Each broker repository carries its own SECURITY.md with the domain
 threat model, the custody declarations, and the compensating controls
 for that domain. The invariants above are the shared spine those
-documents build on. The core's own security addendum for the 0.4.0
-app-protocol closure (audit provenance fields, decision freshness vs
-replay TTL, one-time-code lifecycle) is SECURITY.md in this repository.
+documents build on. The core's own security addenda: the 0.5.0
+auto-class lane (the floor, the fail direction, the audit field group)
+and the 0.4.0 app-protocol closure (audit provenance fields, decision
+freshness vs replay TTL, one-time-code lifecycle) are SECURITY.md in
+this repository.
 
 ## Provenance
 

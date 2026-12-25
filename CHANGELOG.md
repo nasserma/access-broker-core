@@ -3,6 +3,91 @@
 All notable changes to this project are documented in this file.
 Format based on Keep a Changelog; versioning is SemVer.
 
+## [0.5.0] - 2026-12-25
+
+Auto classes and a decision model by default (auto-classes design note
+`review/autoClassesDesignNote-2026-12-25.md`, RULED 2026-12-25,
+decisions 1 to 10; plan `review/autoClassesPlan-2026-12-25.md` Stage 1).
+Core only in this release: no broker adopts the lane until it pins
+v0.5.0 (Stages 2 and 3), so a deployed broker sees no behaviour change
+from this version alone.
+
+### Supersession (owner ruling 2026-12-25)
+
+- "Model judgment annotates, it never releases" is no longer the
+  shipped default for requests INSIDE an owner-approved class. Inside a
+  class the model's low score is one of three conditions that clear a
+  request without a card (not on the floor, deterministic conditions
+  clear, score below the threshold). The model never acts outside a
+  class, never widens scope or operations, and a high score, a timeout
+  or a malformed answer sends the request to the human.
+- The `auto:` block ships ON for an adopting broker; `auto: off` returns
+  the broker to per-request behaviour.
+- `baselines.py` ruling 3 (a supervisory AI is an available option,
+  explicitly not recommended) is superseded for class evaluation.
+
+### Added
+
+- **`auto`** (new module): the class-table parser, pure class
+  evaluation, the ledger, the decision-model client and the fixed
+  vocabularies.
+  - Parser: refuse-to-start (`AutoConfigError`, a `ValueError`) on an
+    unknown key, an unknown condition, an operation or backend the
+    broker did not register, a floor operation or floor resource inside
+    a class, a half-configured model endpoint, or any malformed value.
+    The block is validated in full before `enabled` decides anything.
+  - Floor (always asks; outranks class and model): delete, trash and
+    permanent delete; grant, approval and revocation; credentials and
+    secrets (operation names and resource paths); locks, doors and
+    alarms; email; sudo and shell strings; plus an owner deny list
+    (`auto.floor`) that can only add.
+  - Deterministic conditions per class: budget 50 clears per 24 hours,
+    more than 10 clears in 10 minutes asks, first use of a resource asks,
+    a card already pending for the account asks, and the class's
+    request facts (`no_overwrite`, `known_recipient`, `own_account`; an
+    absent fact fails the condition).
+  - Decision model: System One `noul` question, clear below 0.2 and ask
+    at or above it (the Hermes gate's value, not calibrated on broker
+    requests). Endpoint from `AUTO_MODEL_URL`, `AUTO_MODEL_NAME`,
+    `AUTO_MODEL_API_KEY` (names configurable; a literal never belongs in
+    a file). No endpoint: classes clear on the deterministic conditions
+    alone. Endpoint configured but failing: the request asks. The state
+    carries backend, account, resource, operation, an argument summary
+    cut to 8 KiB, the justification cut to 512 bytes and the class name;
+    never bulk content.
+  - `decide()`: the one call a broker makes at its pending boundary.
+- **Audit fields** `auto_class`, `auto_policy_sha256`, `auto_model`,
+  `auto_score` (optional-when-present, hashed when present). A cleared
+  execution is `executed` with reason `auto_granted:<class>`. Lines
+  written before 0.5.0 verify unchanged.
+- **Boot notice**: `render_auto_notice()` and
+  `ApprovalGatewayCore.announce_auto()` list the active classes, the floor
+  and the model state once at boot. The pending card, the decision
+  grammar and the verbs are unchanged.
+- `config.yaml.example`: the `auto:` block.
+
+### Security notes (details in SECURITY.md)
+
+- The four audit fields are written as one group and only on an
+  `executed` entry whose reason names the same class: a line can never
+  read as both a human-approved grant and a machine clear.
+- A class never overrides a content-screen refusal: the screen runs
+  first at the broker and the request type carries no screen result.
+- Residual risk, stated plainly: an unusual request inside a class that
+  the model scores low runs without the owner. It is bounded by the
+  class's operations and scope and by the budget, and it is in the audit
+  chain with the score. The threshold is carried over, not calibrated.
+
+### Implementation details open to owner ratification
+
+- The exact floor token list and resource markers (`auto.FLOOR_OP_TOKENS`,
+  `auto.FLOOR_RESOURCE_MARKERS`).
+- A clear spends budget at decision time, before the audit write and the
+  backend call (the conservative direction).
+- The class history is in memory and is rebuilt from the audit chain
+  after a restart (`AutoLedger.replay`); the adopting broker wires that
+  replay in Stage 2.
+
 ## [0.4.0] - 2026-11-08
 
 The app-protocol BLOCKED-item closure B1–B8 (approval-client design
