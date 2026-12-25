@@ -32,11 +32,16 @@ rule, custody and the single-owner posture are untouched.
   create, list or widen a class, and an agent-supplied score or risk
   estimate is never an input.
 - **The floor outranks class and model.** Delete, trash and permanent
-  delete; grant, approval and revocation; credentials and secrets
-  (operation names and resource paths); locks, doors and alarms; email;
-  sudo and shell strings always ask. A class that lists a floor
-  operation or a floor resource refuses the start. The owner deny list
-  (`auto.floor`) can only add to the floor.
+  delete; grant, approval and revocation; credentials and secrets;
+  locks, doors and alarms; email; sudo and shell strings; redaction,
+  delegation, sharing, removal, unlinking, bans, kicks and moderation
+  always ask. Floor operation tokens match wherever they appear in an
+  operation name. The floor and the owner deny patterns are matched on
+  the raw resource, on its percent-decoded form and on each component
+  of the normalized resource, so encoding a character cannot hide a
+  marker; a false positive asks, which is the safe direction. A class
+  that lists a floor operation or a floor resource refuses the start.
+  The owner deny list (`auto.floor`) can only add to the floor.
 - **Fail direction toward the human on every arm.** Malformed request,
   floor, out of class, normalization failure, an unmet or absent class
   condition, a pending card for the account, first use of a resource,
@@ -44,16 +49,33 @@ rule, custody and the single-owner posture are untouched.
   unreachable, model answer malformed, and a half-configured model
   endpoint all ask. A clock that steps backwards does not hand back
   budget (a future-dated clear counts as inside the window).
+- **One decision at a time per class table.** The decision (evaluation,
+  model call and spend) holds the class table's lock from start to
+  finish, so parallel requests wait for the model calls ahead of them
+  and the budget and burst limits cannot be passed by concurrent
+  requests. The pending-card fact is passed to the decision as a
+  callable that is read inside it, so a card created by an earlier
+  decision is seen by the next one.
+- **A normalizer failure never propagates.** Whatever exception class
+  the broker's resource normalizer raises, the evaluator asks
+  (normalization failure), the config parse refuses the start
+  (`AutoConfigError`) and the replay at start raises `ValueError`; the
+  exception never leaves the evaluator.
 - **The model is bounded.** It is consulted only after the deterministic
   stage clears. It sees backend, account, resource, operation, an
-  argument summary cut to 8 KiB, the justification cut to 512 bytes and
-  the class name; never bulk content. The request text is sent as
-  untrusted. The endpoint is named by environment variables
-  (`AUTO_MODEL_URL`, `AUTO_MODEL_NAME`, `AUTO_MODEL_API_KEY`); the key
-  travels only in a request header, redirects are refused, the response
-  is capped at 64 KiB, and one call is bounded by a timeout (default 5
-  s, at most 60 s). A non-200, an oversized or undecodable body, or an
-  answer without a usable score is an ask, never a clear.
+  argument summary cut to 8192 bytes, the justification cut to 512
+  bytes and the class name; never bulk content. The limits are bytes of
+  UTF-8, not characters, and each of backend, account, resource and
+  operation is cut to 1024 bytes; control characters in these fields
+  are replaced by a space before the cut. The request text is sent as
+  untrusted. The model is on by default whenever the lane is on: the
+  endpoint is named by environment variables (`AUTO_MODEL_URL`,
+  `AUTO_MODEL_NAME`, `AUTO_MODEL_API_KEY`) and a model block only
+  overrides the variable names and the timeout; the key travels only in
+  a request header, redirects are refused, the response is capped at
+  64 KiB, and one call is bounded by a timeout (default 5 s, at most
+  60 s). A non-200, an oversized or undecodable body, or an answer
+  without a usable score is an ask, never a clear.
 - **Scope is judged with the wall's own normalizer.** Class scopes and
   request resources are both normalized through the broker's registered
   `PolicyRegistry` normalizer and compared with the wall's
@@ -62,8 +84,10 @@ rule, custody and the single-owner posture are untouched.
   the broker; an unregistered name refuses the start.
 - **Config is fail-closed.** An unknown key, an unknown condition, an
   unregistered operation or backend, a half-configured model endpoint
-  or a malformed value refuses the start. The block is validated in full
-  before `enabled` is read.
+  or a malformed value refuses the start. `enabled` is read and checked
+  first, then the rest of the block is validated in full, and only then
+  is the lane turned off when `enabled` is false: a typo cannot hide
+  behind the off switch.
 - **A class never overrides a screen refusal.** The content screen runs
   first at the broker and blocks before the request is submitted; the
   request type carries no screen result and no entry point of the lane
@@ -85,8 +109,9 @@ rule, custody and the single-owner posture are untouched.
   and by the budget, and it is in the audit chain with the score.
 - The threshold (0.2) is the Hermes decision gate's value, carried over.
   No labelled set of broker requests exists, so it is not calibrated.
-- With no model endpoint configured, a class clears on the
-  deterministic conditions alone: the boot notice says so.
+- With the model off (both the URL and the model name variables unset),
+  a class clears on the deterministic conditions alone: the boot notice
+  says so.
 - The request's justification and argument summary are agent-composed
   text. They are bounded and sent as untrusted, and they can still
   steer a model score; that is the reason the deterministic conditions
@@ -94,18 +119,48 @@ rule, custody and the single-owner posture are untouched.
 - The class history (budget, burst, first use) is process memory. A
   restart hands back the budget unless the broker replays its audit
   chain into the ledger (`AutoLedger.replay`); the adopting broker wires
-  that in its own pin round (plan Stage 2).
+  that in its own pin round (plan Stage 2 for the communications and
+  data brokers, Stage 3 for the groupware broker). The six steps the
+  adopting broker wires are listed under "What an adopting broker
+  wires" below.
 - An owner's deny list and floor are exact-name and pattern matches on
   the broker's canonical operation names. A broker that names the same
   destructive act differently from every floor token (for example
   `file.erase`, a floor synonym, versus a name carrying none of them)
   relies on the owner deny list and on that class not listing it.
 
+## What an adopting broker wires
+
+1. Call `decide()` exactly at the pending boundary — the point where a
+   gated request without a grant becomes a pending request, after the
+   wall and the content screen — and nowhere else.
+2. Pass the class history ledger and the clock reading, and pass the
+   pending-card fact as a callable that reads the live snapshot; the
+   decision holds the table's lock, which gives one decision at a time
+   and reads the pending fact inside it.
+3. On a cleared result, write the audit entry (decision executed with
+   the reason and the auto fields from the result) BEFORE the backend
+   call, exactly as a granted execution does; on any asking result,
+   create the pending card as today. A cleared result is spent at
+   decision time and is not refunded when the backend call fails.
+4. After a human-approved execution whose request sits inside a class,
+   call the ledger's `note_seen` with the class name and the resource
+   key; otherwise every such resource asks as a first use until the
+   next restart.
+5. At start, verify the whole audit chain to its end first, and only
+   then replay it into a fresh ledger: the replay takes records as
+   given and does not verify them, so replaying an unverified chain
+   spends budget on forged records.
+6. Check each default table by consequence rather than by name (the
+   owner ruling of 2026-12-25): check every operation a default table
+   lists against what it does, not only against the floor words.
+
 ## Constants open to owner ratification
 
 `DEFAULT_THRESHOLD` (0.2), `DEFAULT_BUDGET` (50 per class per 24 h),
 `DEFAULT_BURST` (10 per 10 min), `DEFAULT_MODEL_TIMEOUT_SECONDS` (5),
-`MODEL_WINDOW_BYTES` (8 KiB) and `MODEL_JUSTIFICATION_BYTES` (512) are
+`MODEL_WINDOW_BYTES` (8192 bytes), `MODEL_JUSTIFICATION_BYTES` (512 bytes)
+and `MODEL_FIELD_BYTES` (1024 bytes) are
 implementation defaults. The threshold, the budget and the burst are
 configurable per block or class; the window sizes are not.
 

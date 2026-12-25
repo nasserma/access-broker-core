@@ -46,6 +46,9 @@ carries all of them; the mechanics live in access-broker-core.
    run without a grant. T2 operations are sensitive and require
    per-operation human approval through an approval gateway on a chat
    platform; the agent cannot self-approve, and batches do not exist.
+   For a broker that has adopted auto classes, a request inside an
+   owner-approved class may be cleared without a card under the
+   conditions the `auto` entry under "What the core owns" lists.
    T3 operations are always gated and, where the action is irreversible,
    are never offered as tools at all.
 
@@ -106,15 +109,23 @@ broker requires, lives in CHANGELOG.md and grows with each broker
 release.
 
 What v0.5.0 adds: auto classes plus a decision model by default (owner
-ruling 2026-12-25). For a broker that adopts the lane, a request inside
-an owner-approved class runs without a card when it is not on the
+ruling 2026-12-25). The decision model is on by default whenever the
+auto lane is on: when the config carries no model key, the core uses
+the default variable names (AUTO_MODEL_URL, AUTO_MODEL_NAME,
+AUTO_MODEL_API_KEY), so setting the URL and the model name in the
+environment turns the model on and leaving both unset turns it off;
+setting exactly one of the two refuses the start (a half-configured
+endpoint). For a broker that adopts the lane, a request inside an
+owner-approved class runs without a card when it is not on the
 always-ask floor, the deterministic conditions clear (budget, burst,
-first use, no pending card, the class's request facts) and the decision
-model, when configured, scores it below 0.2. Everything else produces
-the same card as before. No broker adopts the lane in this release: a
-deployed broker sees no change until it pins v0.5.0 and calls
-`auto.decide()` at its pending boundary. See the `auto` entry under
-"What the core owns", CHANGELOG 0.5.0 and SECURITY.md.
+first use, no pending card, the class's request facts) and the model,
+when it is on, scores it below 0.2; with the model off, the request
+clears on the deterministic conditions alone and the boot notice says
+the model is off. Everything else produces the same card as before.
+No broker adopts the lane in this release: a deployed broker sees no
+change until it pins v0.5.0 and calls `auto.decide()` at its pending
+boundary. See the `auto` entry under "What the core owns", CHANGELOG
+0.5.0 and SECURITY.md.
 
 What v0.3.0 changed in the security posture, in one place: agent-supplied
 card text is capped and rendered single-line-by-construction; the
@@ -294,23 +305,47 @@ SECURITY.md.
   - The FLOOR always asks and outranks class and model: delete, trash
     and permanent delete; grant, approval and revocation; credentials
     and secrets; locks, doors and alarms; email; sudo and shell strings;
-    plus an owner deny list that can only add.
+    redaction, delegation, sharing, removal, unlinking, bans, kicks and
+    moderation; plus an owner deny list that can only add. Floor
+    operation tokens match wherever they appear in an operation name,
+    and the floor and the owner deny patterns are matched on the raw
+    resource, on its percent-decoded form and on each component of the
+    normalized resource, so encoding a character cannot hide a marker;
+    a false positive asks, which is the safe direction.
   - `evaluate()` is pure (no I/O, no clock): lane off, request shape,
     floor, class, normalization, class conditions, pending card, first
-    use, burst, budget — every arm asks.
+    use, burst, budget — every arm asks. A failure of the broker's
+    resource normalizer, whatever exception class the broker uses,
+    never propagates out of the evaluator: it asks (normalization
+    failure).
+  - ONE DECISION AT A TIME: the decision (evaluation, model call and
+    spend) holds the class table's lock from start to finish, so
+    parallel requests wait for the model calls ahead of them and the
+    budget and burst limits cannot be passed by concurrent requests.
+    The pending-card fact is passed to the decision as a callable that
+    is read inside it, so a card created by an earlier decision is seen
+    by the next one. The broker's resource normalizer failing refuses
+    the start at config parse (`AutoConfigError`) and makes the replay
+    at start raise `ValueError`.
   - `decide()` is the broker's one call at the boundary where a GATED
-    request without a grant becomes a pending request. With no model
-    endpoint configured the class clears on the deterministic
-    conditions alone; with an endpoint configured but unreachable, or
-    answering something malformed, or scoring at or above the
-    threshold, the request asks. A clear is spent when decided, and the
-    ledger can be rebuilt from the audit chain after a restart.
+    request without a grant becomes a pending request. With the model
+    off (both the URL and the model name variables unset) the class
+    clears on the deterministic conditions alone; with the model on but
+    unreachable, or answering something malformed, or scoring at or
+    above the threshold, the request asks. A clear is spent when
+    decided, and the ledger can be rebuilt from the audit chain after a
+    restart.
   - The model sees backend, account, resource, operation, an argument
-    summary bounded to 8 KiB, the justification bounded to 512 bytes and
-    the class name. It never sees bulk content, never acts outside a
-    class, and an agent-supplied score is never an input. The endpoint
-    is named by environment variables (`AUTO_MODEL_URL`,
-    `AUTO_MODEL_NAME`, `AUTO_MODEL_API_KEY`); the client is stdlib-only.
+    summary cut to 8192 bytes, the justification cut to 512 bytes (the
+    limits are bytes of UTF-8, not characters; each of backend,
+    account, resource and operation is cut to 1024 bytes, and control
+    characters in these fields are replaced by a space before the cut)
+    and the class name. It never sees bulk content, never acts outside
+    a class, and an agent-supplied score is never an input. The model
+    is on by default whenever the lane is on: the endpoint is named by
+    environment variables (`AUTO_MODEL_URL`, `AUTO_MODEL_NAME`,
+    `AUTO_MODEL_API_KEY`), a model block only overrides the variable
+    names and the timeout, and the client is stdlib-only.
   - A cleared execution is audited as `executed` with reason
     `auto_granted:<class>` and the optional hashed fields `auto_class`,
     `auto_policy_sha256`, `auto_model`, `auto_score`.
@@ -319,6 +354,31 @@ SECURITY.md.
     floor and the model state. The pending card, the decision grammar
     and the verbs are unchanged. A class never overrides a
     content-screen refusal: the screen runs first at the broker.
+  An adopting broker wires six steps:
+
+  1. Call `decide()` exactly at the pending boundary — the point where
+     a gated request without a grant becomes a pending request, after
+     the wall and the content screen — and nowhere else.
+  2. Pass the class history ledger and the clock reading, and pass the
+     pending-card fact as a callable that reads the live snapshot; the
+     decision holds the table's lock, which gives one decision at a
+     time and reads the pending fact inside it.
+  3. On a cleared result, write the audit entry (decision executed with
+     the reason and the auto fields from the result) BEFORE the backend
+     call, exactly as a granted execution does; on any asking result,
+     create the pending card as today. A cleared result is spent at
+     decision time and is not refunded when the backend call fails.
+  4. After a human-approved execution whose request sits inside a
+     class, call the ledger's `note_seen` with the class name and the
+     resource key; otherwise every such resource asks as a first use
+     until the next restart.
+  5. At start, verify the whole audit chain to its end first, and only
+     then replay it into a fresh ledger: the replay takes records as
+     given and does not verify them, so replaying an unverified chain
+     spends budget on forged records.
+  6. Check each default table by consequence rather than by name (the
+     owner ruling of 2026-12-25): check every operation a default table
+     lists against what it does, not only against the floor words.
 
 ## What brokers own
 
@@ -334,7 +394,10 @@ an exemption from it.
 ## Suite invariants (stated once, here)
 
 1. Tier-first evaluation: classification precedes scope matching; gated
-   operations always gate.
+   operations always gate. The one exception (0.5.0): for a broker that
+   has adopted auto classes, a request inside an owner-approved class
+   may be cleared without a card under the conditions the `auto` entry
+   under "What the core owns" lists.
 2. Write-before-operate: an operation without a durable audit entry does
    not run.
 3. Fail-closed on every failure mode; silence grants nothing; restart

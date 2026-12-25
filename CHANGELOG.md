@@ -35,7 +35,9 @@ from this version alone.
     unknown key, an unknown condition, an operation or backend the
     broker did not register, a floor operation or floor resource inside
     a class, a half-configured model endpoint, or any malformed value.
-    The block is validated in full before `enabled` decides anything.
+    The block is validated like this: `enabled` is read and checked
+    first, then the rest of the block is validated in full, and only
+    then is the lane turned off when `enabled` is false.
   - Floor (always asks; outranks class and model): delete, trash and
     permanent delete; grant, approval and revocation; credentials and
     secrets (operation names and resource paths); locks, doors and
@@ -48,13 +50,20 @@ from this version alone.
     absent fact fails the condition).
   - Decision model: System One `noul` question, clear below 0.2 and ask
     at or above it (the Hermes gate's value, not calibrated on broker
-    requests). Endpoint from `AUTO_MODEL_URL`, `AUTO_MODEL_NAME`,
-    `AUTO_MODEL_API_KEY` (names configurable; a literal never belongs in
-    a file). No endpoint: classes clear on the deterministic conditions
-    alone. Endpoint configured but failing: the request asks. The state
-    carries backend, account, resource, operation, an argument summary
-    cut to 8 KiB, the justification cut to 512 bytes and the class name;
-    never bulk content.
+    requests). The model is on by default whenever the lane is on: the
+    endpoint is named by environment variables `AUTO_MODEL_URL`,
+    `AUTO_MODEL_NAME`, `AUTO_MODEL_API_KEY` (names configurable; a
+    literal never belongs in a file), and a model block only overrides
+    the variable names and the timeout. Both URL and name unset: the
+    model is off and classes clear on the deterministic conditions
+    alone. Exactly one of the two set: the start is refused. The model
+    on but failing: the request asks. The state carries backend,
+    account, resource, operation, an argument summary cut to 8192
+    bytes, the justification cut to 512 bytes and the class name; the
+    limits are bytes of UTF-8, not characters, each of backend,
+    account, resource and operation is cut to 1024 bytes, and control
+    characters are replaced by a space before the cut; never bulk
+    content.
   - `decide()`: the one call a broker makes at its pending boundary.
 - **Audit fields** `auto_class`, `auto_policy_sha256`, `auto_model`,
   `auto_score` (optional-when-present, hashed when present). A cleared
@@ -78,6 +87,69 @@ from this version alone.
   class's operations and scope and by the budget, and it is in the audit
   chain with the score. The threshold is carried over, not calibrated.
 
+### Fixed (F-AUTO-1 review batch, 2026-12-25, before publication)
+
+Corrections from the F-AUTO-1 review batch, applied to the 0.5.0
+release text before publication. The owner rulings D-1 (the model
+switch), D-2 (one decision at a time) and D-3 (the sibling verbs on the
+built-in floor) were taken as the defaults throughout.
+
+- Model switch: the decision model is on by default whenever the auto
+  lane is on. When the config carries no model key, the core uses the
+  default variable names (`AUTO_MODEL_URL`, `AUTO_MODEL_NAME`,
+  `AUTO_MODEL_API_KEY`); setting the URL and the model name turns the
+  model on, leaving both unset turns it off (a request inside a class
+  clears on the deterministic conditions alone and the boot notice says
+  the model is off), and setting exactly one of the two refuses the
+  start (a half-configured endpoint). A model block only overrides the
+  variable names and the timeout. The earlier statements that a model
+  block is required for the variables to take effect were removed.
+- Endpoint URL: the URL variable holds the base URL of the endpoint
+  (scheme and host, optional port), and the client appends
+  `/v1/systemone` itself. A base URL that already carries the path
+  would be posted to as `/v1/systemone/v1/systemone` and every call
+  would fail; the config example now says this.
+- Floor: the floor and the owner deny patterns are matched on the raw
+  resource, on its percent-decoded form and on each component of the
+  normalized resource, so encoding a character cannot hide a marker.
+  The operation floor now also covers redaction, delegation, sharing,
+  removal, unlinking, bans, kicks and moderation wherever they appear
+  in an operation name, and the new category is in every floor
+  enumeration in README and SECURITY. A false positive asks, which is
+  the safe direction.
+- Byte limits: the limits on what is sent to the model are bytes of
+  UTF-8, not characters: the argument summary 8192 bytes, the
+  justification 512 bytes, and each of backend, account, resource and
+  operation 1024 bytes. Control characters in these fields are replaced
+  by a space before the cut, and a character that cannot be encoded as
+  UTF-8 (a lone surrogate) is replaced as well, so the model state never
+  raises on agent-supplied text.
+- One decision at a time: the decision (evaluation, model call and
+  spend) holds the class table's lock from start to finish, so parallel
+  requests wait for the model calls ahead of them and the budget and
+  burst limits cannot be passed by concurrent requests. The accepted
+  cost is the wait; the broker passes the pending-card fact as a
+  callable that is read inside the decision, so a card created by an
+  earlier decision is seen by the next one.
+- Normalizer failures: a failure of the broker's resource normalizer,
+  whatever exception class the broker uses, asks (normalization
+  failure) at evaluation, refuses the start at config parse
+  (`AutoConfigError`) and makes the replay at start raise `ValueError`;
+  it never propagates out of the evaluator.
+- Adopter wiring: README and SECURITY now carry one numbered list of
+  the six steps an adopting broker wires (the pending boundary; the
+  ledger, clock and pending-card callables; the audit entry before the
+  backend call and the no-refund rule; `note_seen` after a
+  human-approved execution; verify-then-replay at start; and the floor
+  by consequence in each default table).
+- Validation order: `enabled` is read and checked first, then the rest
+  of the block is validated in full, and only then is the lane turned
+  off when `enabled` is false; the earlier sentence said the block is
+  validated in full before `enabled` is read.
+- Stale rule statements: the tier-model paragraph and the invariant on
+  gated operations now carry the auto-class exception, with a pointer
+  to the auto classes section.
+
 ### Implementation details open to owner ratification
 
 - The exact floor token list and resource markers (`auto.FLOOR_OP_TOKENS`,
@@ -86,7 +158,16 @@ from this version alone.
   backend call (the conservative direction).
 - The class history is in memory and is rebuilt from the audit chain
   after a restart (`AutoLedger.replay`); the adopting broker wires that
-  replay in Stage 2.
+  replay in its own pin round (plan Stage 2 for the communications
+  and data brokers, Stage 3 for the groupware broker). The six steps
+  are listed in the README `auto` entry and in SECURITY.md.
+- The 1024-byte limit on the four identity fields (backend, account,
+  resource, operation) sent to the model.
+- The replacement of control characters by a space, and of a character
+  that cannot be encoded by a question mark, in the fields sent to the
+  model.
+- The percent-decoding of the raw resource for floor matching, which
+  defends a broker whose normalizer does not decode.
 
 ## [0.4.0] - 2026-11-08
 

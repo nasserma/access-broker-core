@@ -67,7 +67,7 @@ auto:
   # model is off and classes clear on the deterministic conditions alone
   # (the boot notice says so). Exactly one set: the start is refused.
   model:
-    url_env: AUTO_MODEL_URL                 # e.g. the System One endpoint, ending /v1/systemone
+    url_env: AUTO_MODEL_URL                 # e.g. the System One endpoint: the BASE URL (scheme and host, optional port); the client appends /v1/systemone itself
     name_env: AUTO_MODEL_NAME               # e.g. the decision model's name
     api_key_env: AUTO_MODEL_API_KEY         # unset or empty: no Authorization header (a local endpoint)
     timeout_seconds: 5                     # one bounded call, 0 < value <= 60
