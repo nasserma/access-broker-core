@@ -150,10 +150,32 @@ built-in floor) were taken as the defaults throughout.
   gated operations now carry the auto-class exception, with a pointer
   to the auto classes section.
 
+### Fixed (F-AUTO-2: second review pass, finding 19, 2026-12-25, before publication)
+
+Owner ruling 2026-12-25: fix first, then push and tag.
+
+- Resource floor spellings: the built-in resource floor matched nine
+  fixed spellings, so a credential file named `private-key`,
+  `id-ed25519` or with a fullwidth spelling of a marker cleared once it
+  had been seen inside a class covering it. The floor now folds every
+  form of the resource before the test (NFKC, percent-decoding again,
+  case folding, and dashes, underscores, dots and spaces read as one
+  separator) and lists more spellings: `privkey`, `id_dsa`, `id_ecdsa`,
+  `tls_key`, `tlskey`, `.netrc`, `.pem`, `.key` beside the earlier
+  nine. A marker that begins with a dot matches as a whole path word;
+  every other marker matches anywhere inside a word, as before. The
+  owner deny patterns are still matched exactly as written on the
+  decoded forms. README and SECURITY now say that for resources the
+  floor is a spelling list, what it catches and what it does not.
+  Finding 20 (operation gerunds and agent nouns, a floor word inside a
+  longer word) is unchanged and stays open.
+
 ### Implementation details open to owner ratification
 
 - The exact floor token list and resource markers (`auto.FLOOR_OP_TOKENS`,
-  `auto.FLOOR_RESOURCE_MARKERS`).
+  `auto.FLOOR_RESOURCE_MARKERS`), and the fold applied to a resource
+  before the marker test (NFKC, case, separators read as one; the
+  dot-prefixed markers matched as whole path words).
 - A clear spends budget at decision time, before the audit write and the
   backend call (the conservative direction).
 - The class history is in memory and is rebuilt from the audit chain

@@ -39,8 +39,25 @@ rule, custody and the single-owner posture are untouched.
   operation name. The floor and the owner deny patterns are matched on
   the raw resource, on its percent-decoded form and on each component
   of the normalized resource, so encoding a character cannot hide a
-  marker; a false positive asks, which is the safe direction. A class
-  that lists a floor operation or a floor resource refuses the start.
+  marker; a false positive asks, which is the safe direction. For
+  resources the floor is a spelling list (`auto.FLOOR_RESOURCE_MARKERS`:
+  credential, secret, password, passwd, the private-key, SSH
+  identity-file and TLS key names, `.env`, `.netrc`, `.pem`, `.key`),
+  matched after folding (NFKC, case, and dashes, underscores, dots and
+  spaces read as one separator, in their plain, percent-encoded and
+  fullwidth spellings), so `private-key`, `PRIVATE_KEY`, `id-ed25519`
+  and a fullwidth marker are one spelling and ask. It catches a
+  resource whose name carries a listed marker and nothing else: a
+  credential file named with no listed marker (an SSH key file called
+  `sshkey`, a service-account JSON file) is not on the floor and relies
+  on the owner deny list, whose patterns are matched exactly as
+  written on the decoded form (a case-sensitive pattern such as
+  `^Work/priv` does not match `Work/PRIVATE`), and on no class scope
+  covering it. The short markers `.env`, `.netrc`, `.pem` and `.key`
+  must stand as a whole path word, so `Work/tls.key` asks and so do
+  the false positives `Work/env` and `Work/server.pem`, while
+  `Work/envelope` and `Work/keyboard` carry no marker. A class that
+  lists a floor operation or a floor resource refuses the start.
   The owner deny list (`auto.floor`) can only add to the floor.
 - **Fail direction toward the human on every arm.** Malformed request,
   floor, out of class, normalization failure, an unmet or absent class
