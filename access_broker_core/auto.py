@@ -277,8 +277,19 @@ FLOOR_OP_TOKENS = frozenset(
     }
 )
 
-#: Credential and secret PATHS: a resource carrying one of these markers
-#: (case-insensitive) is on the floor whatever the operation is.
+#: Credential and secret PATHS. A SPELLING LIST, not a class of files: a
+#: resource carrying one of these markers is on the floor whatever the
+#: operation is; a credential file named another way is not, and relies
+#: on the owner deny list and on no class covering it. The markers are
+#: written in one plain spelling. Before the test every form of the
+#: resource is folded (``_resource_folded_forms``): NFKC, percent-
+#: decoding again, case folding, and separators (dash, underscore, dot,
+#: space and any other non-alphanumeric character) taken as one, so
+#: ``private-key``, ``PRIVATE_KEY``, ``private.key`` and ``ｐｒｉｖａｔｅ－ｋｅｙ``
+#: are one spelling. A marker that begins with a dot (``.env``, ``.pem``)
+#: matches as a whole path word (``.env``, ``tls.key``, ``cert.pem.bak``);
+#: every other marker matches anywhere inside a word, as before (``my-
+#: secrets`` asks; so does ``secretary``, a false positive that asks).
 FLOOR_RESOURCE_MARKERS = (
     "credential",
     "secret",
@@ -286,9 +297,29 @@ FLOOR_RESOURCE_MARKERS = (
     "passwd",
     "private_key",
     "privatekey",
+    "privkey",
     "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
     "id_ed25519",
+    "tls_key",
+    "tlskey",
     ".env",
+    ".netrc",
+    ".pem",
+    ".key",
+)
+
+_WORD_MARKERS = frozenset(
+    m.replace("_", "") for m in FLOOR_RESOURCE_MARKERS if not m.startswith(".")
+)
+#: Whole-word markers: a separator or the start of the form before, a
+#: separator or the end of the form after (the canonical form has every
+#: separator as ``_``).
+_WHOLE_WORD_MARKERS = re.compile(
+    r"(?<![a-z0-9])(?:"
+    + "|".join(re.escape(m[1:]) for m in FLOOR_RESOURCE_MARKERS if m.startswith("."))
+    + r")(?![a-z0-9])"
 )
 
 #: One-line summary of the floor for the boot notice (fixed text).
@@ -557,6 +588,37 @@ def _resource_forms(resource: str, components: Sequence[str]) -> list[str]:
     return forms
 
 
+def _resource_folded_forms(resource: str, components: Sequence[str]) -> list[str]:
+    """Every form from ``_resource_forms`` taken through NFKC and, round
+    by round, percent-decoding again (a fullwidth percent sign becomes
+    one only after NFKC; bounded as the first decoding is), keeping each
+    stage, then case-folded and without format characters (a zero-width
+    character is not a letter and cannot split a marker). PURE."""
+    folded: list[str] = []
+    for form in _resource_forms(resource, components):
+        stage = unicodedata.normalize("NFKC", form)
+        for _ in range(4):
+            flat = stage.casefold()
+            folded.append("".join(ch for ch in flat if unicodedata.category(ch) != "Cf"))
+            decoded = unicodedata.normalize("NFKC", urllib.parse.unquote(stage))
+            if decoded == stage:
+                break
+            stage = decoded
+    return folded
+
+
+def _resource_marker_hit(folded: str) -> bool:
+    """Whether one case-folded form carries a marker. Two spellings of the
+    same form: separators kept as one character (``_``) for the whole-
+    word markers, and removed for the others, so a separator inside a
+    word (``pri.vate.key``) cannot split it. PURE."""
+    canonical = "".join(ch if ch.isalnum() else "_" for ch in folded)
+    squashed = canonical.replace("_", "")
+    return bool(_WHOLE_WORD_MARKERS.search(canonical)) or any(
+        marker in squashed for marker in _WORD_MARKERS
+    )
+
+
 def floor_hit(
     policy: AutoPolicy | None,
     operation: str,
@@ -569,19 +631,17 @@ def floor_hit(
     Three sources, all fixed or owner-tightened: the operation-name
     token vocabulary, the credential/secret resource markers, and the
     owner deny list (extra operations, extra resource patterns). The
-    built-in markers and the owner resource regexes are matched on every
-    form of the resource: the raw string, its percent-decoded forms
-    (bounded rounds), every normalized component, and the components
-    joined with a slash. An owner can only ADD to the floor; nothing
-    removes from it."""
+    built-in resource markers are matched on every form of the resource
+    (the raw string, its percent-decoded forms in bounded rounds, every
+    normalized component, the components joined with a slash), each one
+    folded as ``_resource_folded_forms`` describes; the owner resource
+    regexes are matched on the unfolded forms, exactly as written. An
+    owner can only ADD to the floor; nothing removes from it."""
     if any(token in FLOOR_OP_TOKENS for token in op_tokens(operation)):
         return "floor operation"
     forms = _resource_forms(resource, components)
-    if any(
-        marker in form.lower()
-        for form in forms
-        for marker in FLOOR_RESOURCE_MARKERS
-    ):
+    folded_forms = _resource_folded_forms(resource, components)
+    if any(_resource_marker_hit(folded) for folded in folded_forms):
         return "floor resource"
     if policy is not None:
         if operation in policy.floor_ops:

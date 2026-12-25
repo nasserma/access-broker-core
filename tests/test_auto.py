@@ -1156,6 +1156,8 @@ def _registry_with(normalizer: Any) -> PolicyRegistry:
 
 
 DECODING_REGISTRY = _registry_with(_decoding_norm)
+#: byte-exact: neither decodes nor folds (the data broker registry)
+BYTE_EXACT_REGISTRY = _registry_with(_plain_norm)
 
 
 def _work_policy() -> AutoPolicy:
@@ -1506,3 +1508,184 @@ def test_prune_drops_an_expired_entry_and_keeps_one_inside_the_window():
     assert ledger.clears_in("data_write", NOW, timedelta(days=2)) == 2
     ledger.prune(NOW)
     assert ledger.clears_in("data_write", NOW, timedelta(days=2)) == 1
+
+
+# --- F-AUTO-2 review batch (2026-12-25): finding 19, resource floor spellings ---
+
+#: The review's second pass, probe rows B8 (the fullwidth spelling on a
+#: byte-exact registry) and B9 (separator spellings of listed markers),
+#: then the spellings its finding 19 names and their case, separator,
+#: fullwidth and percent-encoded variants. Every row must ask with the
+#: floor, unseen and seen once.
+_PROBE_B8 = ["Work/．ｅｎｖ", "Work/．ＥＮＶ", "Work/ｓｅｃｒｅｔ"]
+_PROBE_B9 = ["Work/private-key", "Work/PRIVATE-KEY", "Work/id-rsa", "Work/ID-ED25519"]
+_FINDING_19_NAMED = [
+    ".netrc",
+    "Work/.netrc",
+    "Work/.pem",
+    "Work/.key",
+    "Work/privkey.pem",
+    "Work/tls.key",
+    "Work/tls-key",
+    "Work/tls_key",
+    "Work/privkey",
+    "Work/priv-key",
+    "Work/id_ecdsa",
+    "Work/id-dsa",
+    "Work/.ＰＥＭ",
+]
+_FINDING_19_VARIANTS = [
+    "Work/PRIVATE_KEY",
+    "Work/private_key",
+    "Work/PRIVATEKEY",
+    "Work/Private Key",
+    "Work/private.key",
+    "Work/ＰＲＩＶＡＴＥ－ＫＥＹ",
+    "Work/ｐｒｉｖａｔｅ＿ｋｅｙ",
+    "Work/ID_RSA",
+    "Work/id.ed25519",
+    "Work/ＩＤ＿ＲＳＡ",
+    "Work/ＩＤ－ＥＤ２５５１９",
+    "Work/.ＥＮＶ",
+    "Work/．ｅｎｖ.local",
+    "Work/ｔｌｓ．ｋｅｙ",
+    "Work/．ｎｅｔｒｃ",
+    "Work/private%2Dkey",
+    "Work/PRIVATE%2dKEY",
+    "Work/id%2Drsa",
+    "Work/id%2Ded25519",
+    "Work/private%5Fkey",
+    "Work/tls%5Fkey",
+    "Work/%2Eenv",
+    "Work/%2Enetrc",
+    "Work/%2Epem",
+    "Work/%2Ekey",
+    "Work/%2Denv",
+    "Work/%5Fnetrc",
+    "Work/%20pem",
+    "Work/．%２Ｅenv",
+    "Work/％２Ｅｅｎｖ",
+    "Work/%Ｅnv",
+    "Work/private%20key",
+    "Work/pri.vate.key",
+    # format characters are not letters and cannot split a marker
+    "Work/priv\u200bkey",
+    "Work/.\u200benv",
+    "Work/priv\u00adkey",
+]
+FLOOR_SPELLING_FORMS = _PROBE_B8 + _PROBE_B9 + _FINDING_19_NAMED + _FINDING_19_VARIANTS
+
+
+def _fullwidth(text: str) -> str:
+    """ASCII printable to its fullwidth spelling; the space to U+3000."""
+    return "".join(
+        chr(ord(ch) - 0x20 + 0xFF00) if "!" <= ch <= "~" else chr(0x3000) if ch == " " else ch
+        for ch in text
+    )
+
+
+def _spelling_forms(marker: str) -> list[str]:
+    """Every separator spelling of one listed marker, with its case,
+    fullwidth and percent-encoded variants."""
+    dotted = marker.startswith(".")
+    words = marker.removeprefix(".").split("_")
+    forms = [f"Work/{marker}", f"Work/{urllib.parse.quote(marker, safe='')}"]
+    for sep in ("-", "_", ".", " "):
+        spelled = sep.join(words) if dotted else marker.replace("_", sep)
+        for name in (spelled, spelled.upper(), spelled.title(), f"my-{spelled}-old"):
+            forms.append(f"Work/{name}")
+        full = _fullwidth(spelled)
+        if full != spelled:
+            forms.append(f"Work/{full}")
+    return forms
+
+
+def _every_marker_spelling() -> list[tuple[str, str]]:
+    return [(marker, form) for marker in auto.FLOOR_RESOURCE_MARKERS for form in _spelling_forms(marker)]
+
+
+@pytest.mark.parametrize(("marker", "resource"), _every_marker_spelling())
+def test_every_marker_is_floored_in_every_separator_spelling(marker: str, resource: str):
+    assert floor_hit(None, "file.upload", resource) == "floor resource", (marker, resource)
+
+
+@pytest.mark.parametrize("resource", FLOOR_SPELLING_FORMS)
+def test_floor_spelling_asks_unseen_and_seen_once(resource: str):
+    registry = DECODING_REGISTRY if "%" in resource else BYTE_EXACT_REGISTRY
+    policy = _work_policy()
+    key = resource_key(registry, "webdav", "main", resource)
+    unseen = evaluate(
+        policy,
+        registry,
+        req(resource=resource, operation="file.upload"),
+        ledger=AutoLedger(),
+        now=NOW,
+        pending_for_account=False,
+    )
+    seen = AutoLedger()
+    seen.note_seen("data_write", key)
+    seen_again = evaluate(
+        policy,
+        registry,
+        req(resource=resource, operation="file.upload"),
+        ledger=seen,
+        now=NOW,
+        pending_for_account=False,
+    )
+    for result in (unseen, seen_again):
+        assert result.verdict is AutoVerdict.ASK, (resource, result)
+        assert result.reason is AutoReason.FLOOR, (resource, result)
+        assert result.error == "floor resource"
+    assert seen.has_seen("data_write", key) is True
+    assert seen.clears_in("data_write", NOW, auto.BUDGET_WINDOW) == 0
+
+
+@pytest.mark.parametrize(
+    "resource",
+    ["Work/notes.txt", "Work/pw", "Work/keyboard", "Work/envelope", "Work/environment", "Work/keynote"],
+)
+def test_a_similar_harmless_name_still_clears(resource: str):
+    ledger = AutoLedger()
+    ledger.note_seen("data_write", resource_key(BYTE_EXACT_REGISTRY, "webdav", "main", resource))
+    assert floor_hit(None, "file.upload", resource) is None
+    result = evaluate(
+        _work_policy(),
+        BYTE_EXACT_REGISTRY,
+        req(resource=resource, operation="file.upload"),
+        ledger=ledger,
+        now=NOW,
+        pending_for_account=False,
+    )
+    assert result.verdict is AutoVerdict.CLEARED
+    assert result.reason is AutoReason.CLEARED
+
+
+@pytest.mark.parametrize("resource", ["Work/secretary", "Work/passwordless", "Work/my-secrets-guide"])
+def test_a_marker_inside_a_longer_word_asks_as_before(resource: str):
+    # unchanged from 0.5.0: a false positive asks (finding 20 is about
+    # the operation words and stays open)
+    ledger = AutoLedger()
+    ledger.note_seen("data_write", resource_key(BYTE_EXACT_REGISTRY, "webdav", "main", resource))
+    result = evaluate(
+        _work_policy(),
+        BYTE_EXACT_REGISTRY,
+        req(resource=resource, operation="file.upload"),
+        ledger=ledger,
+        now=NOW,
+        pending_for_account=False,
+    )
+    assert result.reason is AutoReason.FLOOR
+    assert result.verdict is AutoVerdict.ASK
+
+
+@pytest.mark.parametrize("resource", ["Work/keyboard", "Work/keychain", "Work/keystore"])
+def test_a_whole_word_marker_inside_a_longer_word_is_not_floored(resource: str):
+    # a whole-word marker must stand alone: `keyboard`, `keychain` and
+    # `keystore` carry no marker (finding 20 class, not changed here)
+    assert floor_hit(None, "file.upload", resource) is None
+
+
+@pytest.mark.parametrize("resource", _PROBE_B8 + _PROBE_B9 + ["Work/.pem", "Work/tls.key"])
+def test_a_class_scope_carrying_a_floor_spelling_is_refused(resource: str):
+    with pytest.raises(AutoConfigError, match="is on the floor"):
+        from_config({"classes": [row(resource=resource)]}, BYTE_EXACT_REGISTRY, environ={})
