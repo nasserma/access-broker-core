@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from access_broker_core.audit import LogWriteError
+from access_broker_core.auto import FLOOR_SUMMARY, AutoClass, AutoNotice
 from access_broker_core.gateways import logic
 from access_broker_core.gateways import logic as logic_mod
 from access_broker_core.gateways.logic import (
@@ -29,6 +30,7 @@ from access_broker_core.gateways.logic import (
     DECISION_EMOJIS,
     DEFAULT_EXPIRY_LABEL,
     ICON_ACTIVE,
+    ICON_AUTO,
     ICON_EXPIRED,
     ICON_LIFECYCLE,
     ICON_PENDING,
@@ -48,6 +50,7 @@ from access_broker_core.gateways.logic import (
     digest_code,
     parse_duration,
     parse_reply,
+    render_auto_notice,
     request_digest,
 )
 from access_broker_core.grants import GrantStore
@@ -1650,3 +1653,100 @@ def test_request_card_prints_the_digest_code(core_env):
     code = digest_code(request_digest(3, [ITEM]))
     assert f"Request code `{code}`" in text
     assert "the approval app shows the same code" in text
+
+
+# ------------------------------------------- auto-class boot notice (0.5.0, design note 2026-12-25)
+
+NOTICE = AutoNotice(
+    classes=(
+        AutoClass(
+            "data_write",
+            "webdav",
+            "main",
+            ("Work", "Projects"),
+            frozenset({"file.mkdir", "file.upload"}),
+        ),
+        AutoClass("a`b", "web*dav", "ma\nin**", ("Work",), frozenset({"file.up`load"})),
+    ),
+    model="off — inside a class, requests clear on the deterministic conditions alone",
+)
+
+
+def test_auto_notice_renders_classes_floor_and_model_as_single_lines():
+    text = render_auto_notice(NOTICE)
+    lines = text.splitlines()
+    assert lines[0] == f"{ICON_AUTO} **auto classes active** — a request inside a class below runs without a card"
+    assert lines[1] == "• `data_write` — `webdav` main: `Work/Projects` — `file.mkdir`, `file.upload`"
+    # owner-config text is one line, code spans cannot be closed, account is neutralized
+    assert lines[2] == "• `a'b` — `web*dav` ma in\\*\\*: `Work` — `file.up'load`"
+    assert lines[3] == f"**Always asks**: {' · '.join(FLOOR_SUMMARY)}"
+    assert lines[4] == f"**Decision model**: {NOTICE.model}"
+    assert len(lines) == 5
+    # the icon is a message type of its own
+    assert MESSAGE_ICONS.count(ICON_AUTO) == 1
+
+
+def test_auto_notice_without_model_omits_the_model_line():
+    text = render_auto_notice(AutoNotice(classes=NOTICE.classes[:1]))
+    assert text.splitlines()[-1].startswith("**Always asks**")
+    assert "Decision model" not in text
+
+
+def test_auto_notice_class_label_is_capped():
+    wide = AutoClass("n", "w", "a" * 1000, ("s" * 1000,), frozenset({"o" * 1000}))
+    text = render_auto_notice(AutoNotice(classes=(wide,)))
+    assert max(len(line) for line in text.splitlines()[1:]) < 900
+
+
+async def test_announce_auto_posts_once_and_posts_nothing_when_off(core_env):
+    core, _store, transport = make_core(core_env)
+    await core.announce_auto(NOTICE)
+    assert transport.sent == [render_auto_notice(NOTICE)]
+    transport.sent.clear()
+    await core.announce_auto(None)
+    assert transport.sent == []
+
+
+async def test_auto_notice_is_tagged_in_a_shared_room(core_env):
+    core, _store, transport = make_core(core_env)
+    tagged = ApprovalGatewayCore(
+        store=core._store, transport=transport, approver="a", now=core._now,
+        shared_room=True, command_prefix="comms",
+    )
+    await tagged.announce_auto(AutoNotice(classes=NOTICE.classes[:1]))
+    assert transport.sent == [f"[comms] {render_auto_notice(AutoNotice(classes=NOTICE.classes[:1]))}"]
+
+
+async def test_auto_notice_is_swallowed_on_delivery_failure(core_env):
+    """Best-effort like the lifecycle notices: a transport failure is
+    logged and swallowed, never allowed to kill the gateway."""
+
+    class BrokenTransport(GatewayTransport):
+        async def send_message(self, text: str) -> str:
+            raise RuntimeError("injected transport failure")
+
+    core = ApprovalGatewayCore(
+        store=None, transport=BrokenTransport(), approver="a", now=lambda: None,
+    )
+    await core.announce_auto(NOTICE)
+
+
+async def test_auto_notice_is_not_posted_without_a_transport(core_env):
+    core, _store, transport = make_core(core_env)
+    core._transport = None
+    await core.announce_auto(NOTICE)
+    assert transport.sent == []
+
+
+async def test_pending_card_and_verbs_are_unchanged_with_the_lane_present(core_env):
+    """The lane adds one notice and nothing else: the card bytes, the
+    decision grammar and the reactions are exactly the pre-0.5.0 ones."""
+    core, _store, transport = make_core(core_env)
+    text = core.render_request(3, "j", [ITEM])
+    code = digest_code(request_digest(3, [ITEM]))
+    assert f"Request code `{code}`" in text
+    assert "auto" not in text.lower()
+    await core.announce_auto(NOTICE)
+    assert parse_reply("comms approve 3 ABCDEFGH") is None  # prefix handled by routing, grammar unchanged
+    assert parse_reply("approve 3 8h ABCDEFGH") == ("approve", 3, timedelta(hours=8), "ABCDEFGH")
+    assert transport.reactions == []

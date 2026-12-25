@@ -82,6 +82,7 @@ from datetime import datetime, timedelta
 from typing import cast
 
 from access_broker_core.audit import AuditLog, LogWriteError
+from access_broker_core.auto import AutoClass, AutoNotice
 from access_broker_core.grants import (
     DEFAULT_PENDING_TIMEOUT,
     GrantRecord,
@@ -164,6 +165,36 @@ def _code_text(value: object, limit: int = 256) -> str:
     inline code span (a backtick would close the span and let the tail
     render as markdown)."""
     return _one_line(value, limit).replace("`", "'")
+
+
+def _auto_class_line(cls: AutoClass) -> str:
+    """One class as ONE line: every owner-config field is either inside a
+    backtick-safe code span or markdown-neutralized, each capped."""
+    ops = ", ".join(f"`{_code_text(op, 64)}`" for op in sorted(cls.ops)) or "—"
+    return (
+        f"{BULLET} `{_code_text(cls.name, 64)}` — `{_code_text(cls.backend, 64)}`"
+        f" {_safe_text(cls.account, 128)}: `{_code_text('/'.join(cls.scope), 256)}` — {ops}"
+    )
+
+
+def render_auto_notice(notice: AutoNotice) -> str:
+    """Markdown for the auto-class boot notice (auto-classes design note
+    2026-12-25, decision 8): bold-label lines and bullets, no table
+    (Element X collapses tables). Every line is ONE physical line with
+    owner-config text neutralized by construction, in the same idiom as
+    the card. The active classes lead (what the owner confirms at boot);
+    the floor and the model state follow on their own bold-labelled
+    lines. Content comes only from the PARSED owner config (``auto.py``)
+    — nothing agent-supplied reaches this renderer.
+    """
+    lines = [
+        f"{ICON_AUTO} **auto classes active** — a request inside a class below runs without a card"
+    ]
+    lines += [_auto_class_line(cls) for cls in notice.classes]
+    lines.append(f"**Always asks**: {' · '.join(_safe_text(item) for item in notice.floor)}")
+    if notice.model:
+        lines.append(f"**Decision model**: {_safe_text(notice.model, _MAX_AUTO_RENDER)}")
+    return "\n".join(lines)
 
 
 def _canonical_item(item: Mapping) -> dict:
@@ -282,6 +313,10 @@ ICON_UNKNOWN_COMMAND = "❓"
 ICON_HELP = "📖"
 ICON_LIFECYCLE = {"started": "🟢", "stopping": "⚪"}
 ICON_LIFECYCLE_DEFAULT = "🔄"
+#: The auto-class boot notice (auto-classes design note 2026-12-25).
+ICON_AUTO = "🛡️"
+#: Render cap for one class label or the model line on that notice.
+_MAX_AUTO_RENDER = 512
 
 # Every outbound message OPENS with one of these icons (format contract);
 # the set is kept collision-free so an icon always means one thing.
@@ -297,6 +332,8 @@ MESSAGE_ICONS = (
     ICON_HELP,
     *ICON_LIFECYCLE.values(),
     *_VERB_ICONS.values(),
+    # The auto-class boot notice (its own message type; no verb).
+    ICON_AUTO,
 )
 
 # Item-line bullet for the non-request renders (one list style suite-wide).
@@ -1161,6 +1198,23 @@ class ApprovalGatewayCore:
             await self._post(f"{icon} **gateway {state}**")
         except Exception:  # noqa: BLE001 - notice is best-effort
             logger.exception("gateway lifecycle notice failed")
+
+    async def announce_auto(self, notice: AutoNotice | None) -> None:
+        """Post the ONE boot notice of the auto-class lane (auto-classes
+        design note 2026-12-25, decision 8): the classes in force, the
+        floor and the model state. The broker calls it once after a
+        successful start, like ``announce_lifecycle``; a delivery
+        failure is logged and swallowed. ``None`` (lane off, or no class
+        active) posts nothing. It is a notice only: no verb, no card and
+        no reaction changes, and the agent cannot influence one word of
+        it (the content is the parsed owner config).
+        """
+        if notice is None or not self._transport:
+            return
+        try:
+            await self._post(render_auto_notice(notice))
+        except Exception:  # noqa: BLE001 - notice is best-effort
+            logger.exception("gateway auto-class notice failed")
 
     def _tag(self, text: str) -> str:
         """Stamp the broker tag on an outbound message (shared-room

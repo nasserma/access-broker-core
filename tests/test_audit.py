@@ -707,3 +707,236 @@ def test_screen_secret_check_still_applies(tmp_path):
     )
     with pytest.raises(ValueError, match="secret"):
         record(log, reason="password is hunter2", screen="clear")
+
+
+# ------------------------------------------- auto-class fields (0.5.0, design note 2026-12-25)
+
+
+def auto_record(log, **over):
+    """An auto-cleared execution as the broker writes it (decision 7)."""
+    kwargs = {
+        "account": "main",
+        "resource": "Work/Projects/report",
+        "operation": "file.upload",
+        "grant_id": None,
+        "decision": "executed",
+        "reason": "auto_granted:data_write",
+        "backend": "webdav",
+        "auto_class": "data_write",
+        "auto_policy_sha256": "a" * 64,
+    }
+    kwargs.update(over)
+    return log.record(**kwargs)
+
+
+def test_auto_fields_written_when_declared(tmp_path):
+    log = make_log(tmp_path)
+    auto_record(log, auto_model="clef:27b", auto_score=0.07)
+    rec = json.loads(lines_of(tmp_path)[0])
+    assert rec["auto_class"] == "data_write"
+    assert rec["auto_policy_sha256"] == "a" * 64
+    assert rec["auto_model"] == "clef:27b"
+    assert rec["auto_score"] == 0.07
+    assert rec["reason"] == "auto_granted:data_write" and rec["decision"] == "executed"
+
+
+def test_auto_fields_absent_when_none_and_on_a_human_grant(tmp_path):
+    """None means no auto clear: a legacy call and a human-approved grant
+    write no auto field."""
+    log = make_log(tmp_path)
+    record(log)
+    record(log, decision="executed", reason="ok", grant_id=7)
+    for line in lines_of(tmp_path):
+        rec = json.loads(line)
+        assert not [k for k in rec if k.startswith("auto_")]
+
+
+def test_auto_score_is_written_as_a_float(tmp_path):
+    log = make_log(tmp_path)
+    auto_record(log, auto_model="m", auto_score=1)
+    assert json.loads(lines_of(tmp_path)[0])["auto_score"] == 1.0
+
+
+def test_auto_fields_are_chained(tmp_path):
+    """Every auto field is inside the record hash: editing one, or adding
+    the group to a human-grant line, is detected."""
+    log = make_log(tmp_path)
+    auto_record(log)
+    record(log)
+    lines = lines_of(tmp_path)
+    for key, value in (("auto_class", "other"), ("auto_policy_sha256", "b" * 64)):
+        rec = json.loads(lines[0])
+        rec[key] = value
+        (tmp_path / "audit.log").write_text(json.dumps(rec, sort_keys=True) + "\n")
+        assert "hash mismatch" in (verify_chain(tmp_path / "audit.log").error or "")
+    rec = json.loads(lines[1])
+    rec["auto_class"] = "data_write"
+    (tmp_path / "audit.log").write_text(lines[0] + "\n" + json.dumps(rec, sort_keys=True) + "\n")
+    assert "hash mismatch" in (verify_chain(tmp_path / "audit.log").error or "")
+    (tmp_path / "audit.log").write_text("\n".join(lines) + "\n")
+    assert verify_chain(tmp_path / "audit.log").ok
+
+
+def test_auto_cleared_and_auto_absent_lines_verify_together(tmp_path):
+    log = make_log(tmp_path)
+    record(log, resource="before")
+    auto_record(log)
+    record(log, resource="after")
+    assert verify_chain(tmp_path / "audit.log").lines == 3
+
+
+def test_lines_written_before_the_auto_fields_still_verify(tmp_path):
+    """A line hashed by the PRE-0.5.0 field set (built here by hand, over
+    the old fields only — no audit code involved) chains with a line the
+    new writer appends after it, and the whole chain verifies."""
+    old = {
+        "timestamp": "2026-12-20T09:00:00+00:00",
+        "account": "main",
+        "resource": "Work",
+        "operation": "file.read",
+        "grant_id": 3,
+        "decision": "executed",
+        "reason": "ok",
+        "backend": "webdav",
+        "principal": "agent",
+        "prev_sha256": "0" * 64,
+    }
+    old["sha256"] = hashlib.sha256(
+        json.dumps({k: v for k, v in old.items() if k != "prev_sha256"}, sort_keys=True).encode()
+    ).hexdigest()
+    head = {"sha256": old["sha256"], "lines": 1}
+    (tmp_path / "audit.log").write_text(json.dumps(old, sort_keys=True) + "\n")
+    (tmp_path / "audit.log.head").write_text(json.dumps(head, sort_keys=True) + "\n")
+    assert verify_chain(tmp_path / "audit.log").ok
+    log = make_log(tmp_path)  # recovers the old line's hash as the chain head
+    auto_record(log)
+    lines = lines_of(tmp_path)
+    assert json.loads(lines[1])["prev_sha256"] == old["sha256"]
+    assert verify_chain(tmp_path / "audit.log").lines == 2
+    # the new line's hash is over the record WITHOUT prev_sha256, old rule
+    new = json.loads(lines[1])
+    payload = {k: v for k, v in new.items() if k not in {"prev_sha256", "sha256"}}
+    assert hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest() == new["sha256"]
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"auto_class": "Bad-Class"},
+        {"auto_class": "x" * 65},
+        {"auto_class": 7},
+        {"auto_policy_sha256": "a" * 63},
+        {"auto_policy_sha256": None},
+        {"auto_policy_sha256": 5},
+        {"auto_model": "model with spaces"},
+        {"auto_model": "x" * 129},
+        {"auto_model": 3},
+        {"auto_score": True},
+        {"auto_score": "0.1"},
+        {"auto_score": 1.01},
+        {"auto_score": -0.1},
+    ],
+)
+def test_auto_field_shape_refused_before_write(tmp_path, over):
+    log = make_log(tmp_path)
+    with pytest.raises(ValueError, match="auto"):
+        auto_record(log, **over)
+    assert not (tmp_path / "audit.log").exists()
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"auto_model": "m"},
+        {"auto_policy_sha256": "a" * 64},
+        {"auto_model": "m", "auto_score": 0.1},
+        {"auto_policy_sha256": "a" * 64, "auto_score": 0.1},
+    ],
+)
+def test_auto_group_without_a_class_is_refused(tmp_path, over):
+    """The group is led by auto_class or absent: no orphan digest, no
+    model, and above all no score with nothing to attribute it to."""
+    log = make_log(tmp_path)
+    kwargs = {"auto_class": None, "auto_policy_sha256": None}
+    kwargs.update(over)
+    with pytest.raises(ValueError, match="auto_class|auto_policy"):
+        auto_record(log, **kwargs)
+
+
+def test_auto_score_without_a_model_is_refused(tmp_path):
+    log = make_log(tmp_path)
+    with pytest.raises(ValueError, match="without auto_model"):
+        auto_record(log, auto_score=0.1)
+
+
+@pytest.mark.parametrize(
+    ("decision", "reason"),
+    [("submitted", "auto_granted:data_write"), ("approved", "auto_granted:data_write"),
+     ("refused", "auto_granted:data_write"), ("executed", "ok"),
+     ("executed", "auto_granted:other"), ("executed", "auto_granted:data_write "),
+     ("executed", None)],
+)
+def test_auto_class_rides_only_its_own_executed_entry(tmp_path, decision, reason):
+    """A lifecycle entry, a human decision, or a reason naming another
+    class can never carry the auto group (a human grant never reads as a
+    machine clear, and the reverse)."""
+    log = make_log(tmp_path)
+    with pytest.raises(ValueError, match="auto_class"):
+        auto_record(log, decision=decision, reason=reason)
+    assert not (tmp_path / "audit.log").exists()
+
+
+def test_auto_fields_cannot_smuggle_a_configured_secret(tmp_path):
+    log = AuditLog(path=tmp_path / "audit.log", clock=lambda: NOW, secrets=["".join(["hun", "ter", "two"])])
+    with pytest.raises(ValueError, match="secret"):
+        auto_record(log, auto_model="".join(["hun", "ter", "two"]))
+
+
+def test_auto_clear_through_the_real_lane_lands_in_the_chain(tmp_path):
+    """decide() -> audit_fields() -> record(): an auto-cleared request is
+    written BEFORE the backend call, with the class, the policy digest
+    and — when a model scored it — the model and score."""
+    from access_broker_core.auto import AutoLedger, AutoRequest, decide, from_config
+    from access_broker_core.policy import OperationClass, PolicyRegistry
+
+    def norm(raw, backend):
+        return tuple(p for p in raw.split("/") if p)
+
+    registry = PolicyRegistry(
+        {"file.upload": OperationClass.GATED}, frozenset({"webdav"}), norm
+    )
+    policy = from_config(
+        {"model": {}}, registry, defaults=[{"name": "data_write", "backend": "webdav",
+                                            "account": "main", "resource": "Work",
+                                            "ops": ["file.upload"]}]
+    )
+    assert policy is not None
+    request = AutoRequest("webdav", "main", "Work/report", "file.upload", "j", facts={})
+    ledger = AutoLedger()
+    ran: list[int] = []
+    log = make_log(tmp_path)
+
+    async def run() -> None:
+        first = await decide(policy, registry, request, ledger=ledger, now=NOW,
+                             pending_for_account=False, environ={})
+        assert first.reason.value == "first_use"  # nothing written: it asked
+        # the human approved that first card; its execution touched the resource
+        ledger.note_seen("data_write", ("webdav", "main", "Work", "report"))
+        second = await decide(policy, registry, request, ledger=ledger, now=NOW,
+                              pending_for_account=False, environ={})
+        assert second.cleared
+        reason, fields = second.audit_fields(policy)
+        log.record(
+            "main", "Work/report", "file.upload", None, "executed", reason,
+            then=lambda: ran.append(1), backend="webdav", **fields,
+        )
+
+    import asyncio
+
+    asyncio.run(run())
+    assert ran == [1]
+    rec = json.loads(lines_of(tmp_path)[0])
+    assert rec["auto_class"] == "data_write" and rec["auto_policy_sha256"] == policy.sha256
+    assert "auto_model" not in rec and "auto_score" not in rec
+    assert verify_chain(tmp_path / "audit.log").ok
+    assert len(lines_of(tmp_path)) == 1

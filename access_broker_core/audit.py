@@ -89,6 +89,13 @@ _CHAINED_FIELDS = (
     "credential_class",
     "channel",
     "request_digest",
+    # Auto-class fields (auto-classes design note 2026-12-25, decision
+    # 7): OPTIONAL-WHEN-PRESENT on the same legacy-compatible seam, so
+    # every line written before 0.5.0 still verifies.
+    "auto_class",
+    "auto_model",
+    "auto_score",
+    "auto_policy_sha256",
 )
 
 #: Tier-2 lifecycle event types (goal contract D5): the values written in
@@ -144,6 +151,15 @@ _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 #: the exact authorization being granted — always 64 lowercase hex.
 _REQUEST_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
+#: Auto-class field shapes (auto-classes design note 2026-12-25,
+#: decision 7). ``auto_class`` names the owner-approved class that
+#: cleared the execution; ``auto_policy_sha256`` is the digest of the
+#: class table it was cleared under; ``auto_model`` and ``auto_score``
+#: are present exactly when a decision model scored the request.
+_AUTO_CLASS_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_AUTO_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+#: The reason prefix an auto-cleared execution carries (``auto.py``).
+AUTO_GRANTED_PREFIX = "auto_granted:"
 
 
 def _check_screen_value(screen) -> None:
@@ -209,6 +225,90 @@ def _check_app_protocol_fields(
         raise ValueError(
             f"refusing to record request_digest {request_digest!r}: not"
             " a canonical sha256 request digest (64 lowercase hex)"
+        )
+
+
+def _check_auto_fields(
+    auto_class=None, auto_model=None, auto_score=None, auto_policy_sha256=None
+) -> None:
+    """Fail-closed gates on the optional auto-class fields (design note
+    2026-12-25, decision 7). Runs BEFORE the entry is built.
+
+    The four fields are written as ONE group and only on an auto-cleared
+    execution, so a line can never read as both a human-approved grant
+    and a machine clear:
+
+    - the group is either absent entirely or led by ``auto_class``;
+    - it rides ONLY an ``executed`` entry whose reason is
+      ``auto_granted:<auto_class>`` — the identity lives in the reason,
+      the class field must agree with it, and a lifecycle entry (a
+      submission, a human decision, a refusal) can never carry it;
+    - ``auto_policy_sha256`` is 64 lowercase hex and required with the
+      class;
+    - ``auto_model`` is a bounded single-line model name and
+      ``auto_score`` a real number in [0, 1]; a score without a model
+      is refused (a number nobody can attribute is not a score). A
+      cleared request with no endpoint configured carries neither.
+    """
+    absent = (
+        auto_class is None
+        and auto_model is None
+        and auto_score is None
+        and auto_policy_sha256 is None
+    )
+    if absent:
+        return
+    if (
+        auto_class is None
+        or not isinstance(auto_class, str)
+        or not _AUTO_CLASS_RE.match(auto_class)
+    ):
+        raise ValueError(
+            f"refusing to record auto fields without a valid auto_class {auto_class!r}"
+            " (lowercase [a-z0-9_], max 64)"
+        )
+    if (
+        auto_policy_sha256 is None
+        or not isinstance(auto_policy_sha256, str)
+        or not _REQUEST_DIGEST_RE.match(auto_policy_sha256)
+    ):
+        raise ValueError(
+            "refusing to record auto fields without a valid auto_policy_sha256 (64 lowercase hex)"
+        )
+    if auto_model is not None and (
+        not isinstance(auto_model, str) or not _AUTO_MODEL_RE.match(auto_model)
+    ):
+        raise ValueError(
+            f"refusing to record auto_model {auto_model!r}: not a bounded single-line model name"
+        )
+    if auto_score is not None and (
+        isinstance(auto_score, bool)
+        or not isinstance(auto_score, (int, float))
+        or not 0 <= auto_score <= 1
+    ):
+        raise ValueError(f"refusing to record auto_score {auto_score!r}: not a number in [0, 1]")
+    if auto_score is not None and auto_model is None:
+        raise ValueError(
+            "refusing to record auto_score without auto_model: a score must name its model"
+        )
+
+
+def _check_auto_reason(decision, reason, auto_class) -> None:
+    """Second half of the auto-field gate (see ``_check_auto_fields``):
+    the group rides only an executed entry whose reason names the same
+    class. Called by ``record`` with the ALREADY validated class, so
+    the class and the reason cannot disagree."""
+    if auto_class is None:
+        return
+    if decision != "executed" or not isinstance(reason, str):
+        raise ValueError(
+            f"refusing to record auto_class {auto_class!r} on a {decision!r} entry:"
+            " an auto clear is written only as an executed entry"
+        )
+    if reason != f"{AUTO_GRANTED_PREFIX}{auto_class}":
+        raise ValueError(
+            f"refusing to record auto_class {auto_class!r} with reason {reason!r}:"
+            f" the reason of an auto-cleared execution is {AUTO_GRANTED_PREFIX}<class>"
         )
 
 
@@ -347,6 +447,10 @@ class AuditLog:
         credential_class: str | None = None,
         channel: str | None = None,
         request_digest: str | None = None,
+        auto_class: str | None = None,
+        auto_model: str | None = None,
+        auto_score: float | None = None,
+        auto_policy_sha256: str | None = None,
     ) -> object:
         """Write the audit entry, flush, then run ``then``. Returns whatever
         ``then`` returns, or None when ``then`` is not given.
@@ -396,11 +500,32 @@ class AuditLog:
         of the chain hash but optional, so legacy lines still verify;
         a value outside its shape or vocabulary is refused before write.
 
+        auto_class / auto_policy_sha256 / auto_model / auto_score carry
+        the auto-class clear (auto-classes design note 2026-12-25,
+        decision 7): WHICH owner-approved class cleared the execution
+        and the digest of the class table it was cleared under, plus —
+        exactly when a decision model scored the request — the model
+        name and its score. The group rides ONLY an ``executed`` entry
+        whose reason is ``auto_granted:<auto_class>``, so a line can
+        never read as both a human-approved grant and a machine clear.
+        All four are part of the chain hash but optional, so legacy
+        lines still verify; a value outside its shape is refused before
+        write.
+
         Raises LogWriteError when the write fails (callback NOT run).
         Raises ValueError when a field would contain a configured secret
         (also NOT run - and not written).
         """
-        self._check_secrets(account, resource, operation, decision, reason)
+        self._check_secrets(
+            account,
+            resource,
+            operation,
+            decision,
+            reason,
+            auto_class,
+            auto_model,
+            auto_policy_sha256,
+        )
         _check_custody_value(custody)
         _check_screen_value(screen)
         _check_app_protocol_fields(
@@ -409,6 +534,13 @@ class AuditLog:
             channel=channel,
             request_digest=request_digest,
         )
+        _check_auto_fields(
+            auto_class=auto_class,
+            auto_model=auto_model,
+            auto_score=auto_score,
+            auto_policy_sha256=auto_policy_sha256,
+        )
+        _check_auto_reason(decision, reason, auto_class)
 
         entry = {
             "timestamp": self._clock().isoformat(),
@@ -440,6 +572,16 @@ class AuditLog:
             entry["channel"] = channel
         if request_digest is not None:
             entry["request_digest"] = request_digest
+        # Auto-class clear (decision 7): optional-when-present, hashed
+        # only when present — the same legacy-compatible seam.
+        if auto_class is not None:
+            entry["auto_class"] = auto_class
+        if auto_model is not None:
+            entry["auto_model"] = auto_model
+        if auto_score is not None:
+            entry["auto_score"] = float(auto_score)
+        if auto_policy_sha256 is not None:
+            entry["auto_policy_sha256"] = auto_policy_sha256
         line_record = dict(entry)
         line_record["prev_sha256"] = self._prev_sha256
         line_record["sha256"] = hashlib.sha256(_chain_payload(entry).encode()).hexdigest()
