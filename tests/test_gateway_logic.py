@@ -1699,10 +1699,15 @@ def test_auto_notice_class_label_is_capped():
 
 
 async def test_announce_auto_posts_once_and_posts_nothing_when_off(core_env):
+    # two independent boot cycles: each boot posts its notice exactly once
+    for _ in range(2):
+        boot_transport = FakeTransport()
+        booted = ApprovalGatewayCore(
+            store=None, transport=boot_transport, approver="a", now=lambda: None,
+        )
+        await booted.announce_auto(NOTICE)
+        assert boot_transport.sent == [render_auto_notice(NOTICE)]
     core, _store, transport = make_core(core_env)
-    await core.announce_auto(NOTICE)
-    assert transport.sent == [render_auto_notice(NOTICE)]
-    transport.sent.clear()
     await core.announce_auto(None)
     assert transport.sent == []
 
@@ -1717,7 +1722,7 @@ async def test_auto_notice_is_tagged_in_a_shared_room(core_env):
     assert transport.sent == [f"[comms] {render_auto_notice(AutoNotice(classes=NOTICE.classes[:1]))}"]
 
 
-async def test_auto_notice_is_swallowed_on_delivery_failure(core_env):
+async def test_auto_notice_is_swallowed_on_delivery_failure(core_env, caplog):
     """Best-effort like the lifecycle notices: a transport failure is
     logged and swallowed, never allowed to kill the gateway."""
 
@@ -1728,7 +1733,11 @@ async def test_auto_notice_is_swallowed_on_delivery_failure(core_env):
     core = ApprovalGatewayCore(
         store=None, transport=BrokenTransport(), approver="a", now=lambda: None,
     )
-    await core.announce_auto(NOTICE)
+    with caplog.at_level("ERROR", logger=logic_mod.__name__):
+        await core.announce_auto(NOTICE)
+    assert any(
+        "gateway auto-class notice failed" in rec.message for rec in caplog.records
+    )
 
 
 async def test_auto_notice_is_not_posted_without_a_transport(core_env):

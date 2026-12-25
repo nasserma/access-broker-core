@@ -12,7 +12,9 @@ without a card, a hard floor of operations that always asks, and
 An AUTO CLASS is an owner-approved rule: a set of operations over a scope
 on one account. A request inside a class runs without a card when
 
-- it is not on the FLOOR (the floor outranks class and model),
+- it is not on the FLOOR (the floor outranks class and model), matched
+  against the raw resource, its percent-decoded forms (bounded rounds),
+  every normalized component and the components joined with a slash,
 - the class's deterministic conditions clear (budget, burst, first use
   of a resource, no card already pending, the class's request facts), and
 - the decision model, when configured, scores it below the threshold.
@@ -26,6 +28,17 @@ Contract:
   in; the wall (``policy.py::check()``) is untouched — this module sits at
   the call-site layer above it, at the boundary where a GATED request
   without a grant becomes a pending request.
+- ``decide()`` is the broker's ONE call: it holds one decision at a time
+  per class table (the ledger's decision lock), so parallel requests wait
+  for the model calls ahead of them and the spend is atomic with the
+  budget and burst checks. The pending-card fact should be passed as a
+  callable that reads the broker's live snapshot, so it is read inside
+  the decision.
+- The model is ON whenever the lane is on: no model key means the three
+  default environment variable names apply. The environment variables
+  are the switch; an owner who wants no model leaves the URL and name
+  variables unset. A model block only overrides the variable names and
+  the timeout.
 - Fail direction is ALWAYS toward the human: floor hit, out of class, a
   failed condition, budget or burst spent, first use, a pending card, a
   high model score, an unreachable model, a malformed answer, a malformed
@@ -35,17 +48,19 @@ Contract:
 - The model never acts outside a class, never widens scope or operations,
   and never receives bulk content: the state is backend, account,
   resource, operation, a bounded argument summary, the justification and
-  the class name. An agent-supplied score or risk estimate is never an
-  input; the justification is sent as UNTRUSTED text.
-- With no model endpoint configured the class clears on the
-  deterministic conditions alone; with an endpoint configured but
+  the class name — the text fields cut to UTF-8 byte limits. An
+  agent-supplied score or risk estimate is never an input; the
+  justification is sent as UNTRUSTED text.
+- With the three model environment variables unset the class clears on
+  the deterministic conditions alone; with an endpoint configured but
   failing the request asks.
 - Config: the block ships ON for an adopting broker (its default class
   table). Refuse-to-start (``AutoConfigError``, a ``ValueError``) on an
   unknown key, an unknown condition, an operation the broker did not
   register, a class naming a floor operation or scope, a half-configured
-  model endpoint, or a malformed block — even when ``enabled`` is false
-  (validate-then-enable, the screening module's rule).
+  model endpoint (with or without a model block), or a malformed block —
+  even when ``enabled`` is false (validate-then-enable, the screening
+  module's rule).
 - Fixed vocabularies: verdicts, reasons and conditions are enums; audit
   fields and tests are exact, the same discipline as ``screening.py``.
 - The scope of a class and the resource of a request are normalized
@@ -76,6 +91,8 @@ import json
 import math
 import os
 import re
+import unicodedata
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -83,7 +100,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from access_broker_core.policy import PolicyError, PolicyRegistry, covers
+from access_broker_core.policy import PolicyRegistry, covers
 
 #: Clear below this score, ask at or above it (decision 5: the Hermes
 #: decision gate's value, carried over and NOT calibrated on broker
@@ -101,10 +118,13 @@ MAX_TEXT_LENGTH = 1024
 #: The only success status of the model endpoint.
 _HTTP_OK = 200
 
-#: What reaches the model (decision 5): a bounded argument summary and
-#: the justification. Never bulk content.
+#: What reaches the model (decision 5), each field a UTF-8 BYTE ceiling:
+#: the bounded argument summary, the justification, and the four request
+#: identity fields (backend, account, resource, operation). Never bulk
+#: content.
 MODEL_WINDOW_BYTES = 8192
 MODEL_JUSTIFICATION_BYTES = 512
+MODEL_FIELD_BYTES = 1024
 DEFAULT_MODEL_TIMEOUT_SECONDS = 5.0
 MAX_MODEL_TIMEOUT_SECONDS = 60.0
 
@@ -213,6 +233,47 @@ FLOOR_OP_TOKENS = frozenset(
         "script",
         "scripts",
         "run",
+        # redaction operations
+        "redact",
+        "redacts",
+        "redacted",
+        "redacting",
+        "redaction",
+        # delegation operations
+        "delegate",
+        "delegates",
+        "delegated",
+        "delegation",
+        "delegations",
+        # sharing operations
+        "share",
+        "shares",
+        "shared",
+        "sharing",
+        # removal operations
+        "remove",
+        "removes",
+        "removed",
+        "removal",
+        # unlinking operations
+        "unlink",
+        "unlinks",
+        "unlinked",
+        # rm operations
+        "rm",
+        # ban operations
+        "ban",
+        "bans",
+        "banned",
+        # kick operations
+        "kick",
+        "kicks",
+        "kicked",
+        # moderation operations
+        "moderate",
+        "moderates",
+        "moderated",
+        "moderation",
     }
 )
 
@@ -238,6 +299,7 @@ FLOOR_SUMMARY = (
     "locks, doors and alarms",
     "email and messages to a new recipient",
     "sudo and shell strings",
+    "redaction, delegation, sharing, removal, unlinking, bans, kicks and moderation",
 )
 
 _OP_TOKEN_SPLIT = re.compile(r"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -359,8 +421,12 @@ class AutoPolicy:
         return tuple(c for c in self.classes if c.enabled)
 
     def is_configured_for_model(self, environ: Mapping[str, str]) -> bool:
-        """True when a model block is present AND both its endpoint
-        variables are set at the moment asked."""
+        """True when the model's two endpoint variables are set at the
+        moment asked. Whenever the lane is on, the three default
+        variable names apply unless a model block overrides them (or a
+        directly built policy carries no ModelSpec); the environment
+        variables are the switch, and an owner who wants no model
+        leaves the URL and name variables unset."""
         if self.model is None:
             return False
         url, name, _key = self.model.resolve(environ)
@@ -405,11 +471,15 @@ class AutoRequest:
     """One operation the broker is about to turn into a pending request.
 
     ``resource`` is the RAW resource exactly as the wall received it;
-    ``operation`` is the canonical name the wall classified. ``facts``
+    the floor matches it on the raw string, its percent-decoded forms,
+    and the normalized components. ``operation`` is the canonical name
+    the wall classified. ``facts``
     are broker-determined request facts (``overwrite``, ``new_recipient``,
     ``own_account``) — never agent-supplied. ``arguments`` is a bounded
     summary the broker assembles; bulk content never belongs here, and
-    it is cut to MODEL_WINDOW_BYTES before anything is sent. There is
+    it is cut to MODEL_WINDOW_BYTES UTF-8 bytes before anything is sent
+    (the justification and the four identity fields are cut to UTF-8
+    bytes the same way). There is
     deliberately no field for a screen verdict: a content-screen refusal
     is final before this module is consulted.
     """
@@ -468,24 +538,82 @@ def op_tokens(operation: str) -> frozenset[str]:
     return frozenset(t.lower() for t in _OP_TOKEN_SPLIT.split(operation) if t)
 
 
-def floor_hit(policy: AutoPolicy | None, operation: str, resource: str) -> str | None:
+def _resource_forms(resource: str, components: Sequence[str]) -> list[str]:
+    """Every form the floor tests: the raw resource, its percent-decoded
+    forms (repeated while the string changes, at most three rounds, as
+    defense for a broker normalizer that does not decode), every
+    normalized component, and the components joined with a slash."""
+    forms = [resource]
+    decoded = resource
+    for _ in range(3):
+        next_decoded = urllib.parse.unquote(decoded)
+        if next_decoded == decoded:
+            break
+        forms.append(next_decoded)
+        decoded = next_decoded
+    forms.extend(components)
+    if components:
+        forms.append("/".join(components))
+    return forms
+
+
+def floor_hit(
+    policy: AutoPolicy | None,
+    operation: str,
+    resource: str,
+    *,
+    components: Sequence[str] = (),
+) -> str | None:
     """The floor reason for one operation/resource, or None. PURE.
 
     Three sources, all fixed or owner-tightened: the operation-name
     token vocabulary, the credential/secret resource markers, and the
-    owner deny list (extra operations, extra resource patterns). An
-    owner can only ADD to the floor; nothing removes from it."""
+    owner deny list (extra operations, extra resource patterns). The
+    built-in markers and the owner resource regexes are matched on every
+    form of the resource: the raw string, its percent-decoded forms
+    (bounded rounds), every normalized component, and the components
+    joined with a slash. An owner can only ADD to the floor; nothing
+    removes from it."""
     if any(token in FLOOR_OP_TOKENS for token in op_tokens(operation)):
         return "floor operation"
-    lowered = resource.lower()
-    if any(marker in lowered for marker in FLOOR_RESOURCE_MARKERS):
+    forms = _resource_forms(resource, components)
+    if any(
+        marker in form.lower()
+        for form in forms
+        for marker in FLOOR_RESOURCE_MARKERS
+    ):
         return "floor resource"
     if policy is not None:
         if operation in policy.floor_ops:
             return "owner deny list"
-        if any(p.search(resource) is not None for p in policy.floor_resources):
+        if any(
+            p.search(form) is not None
+            for p in policy.floor_resources
+            for form in forms
+        ):
             return "owner deny list (resource)"
     return None
+
+
+def _normalize_resource(
+    registry: PolicyRegistry, resource: str, backend: str
+) -> tuple[tuple[str, ...] | None, str | None, str | None]:
+    """Normalize through the broker's registry, failing closed.
+
+    Returns ``(components, reason_value, exception_type_name)``: on any
+    exception ``components`` is None and the other two carry the string
+    ``reason`` value the exception carried (when it had one) and the
+    exception's type name. The wall's rule (``policy.py`` lines 322-339)
+    applies here too: the reason VALUE is the seam contract, the
+    exception class is not inspected, and anything else is a
+    normalization failure — never an escape out of this module.
+    """
+    try:
+        return registry.normalize_resource(resource, backend), None, None
+    except Exception as exc:  # noqa: BLE001 - fail closed, never propagate
+        reason = getattr(exc, "reason", None)
+        value = getattr(reason, "value", None)
+        return None, value if isinstance(value, str) else None, type(exc).__name__
 
 
 # ---------------------------------------------------------- config parsing
@@ -591,18 +719,18 @@ def _class(
         raise AutoConfigError(f"auto {where}: backend {backend!r} is not registered by this broker")
     account = _text(raw.get("account"), f"{where}.account")
     resource = _text(raw.get("resource"), f"{where}.resource")
-    try:
-        scope = tuple(registry.normalize_resource(resource, backend))
-    except PolicyError as exc:
+    scope, reason_value, error_type = _normalize_resource(registry, resource, backend)
+    if scope is None:
+        detail = reason_value if reason_value is not None else error_type
         raise AutoConfigError(
-            f"auto {where}: resource {resource!r} does not normalize ({exc.reason.value})"
-        ) from exc
+            f"auto {where}: resource {resource!r} does not normalize ({detail})"
+        )
     if not scope or any(not part for part in scope):
         raise AutoConfigError(
             f"auto {where}: resource {resource!r} normalizes to an empty scope;"
             " an empty scope would cover the whole account"
         )
-    hit = floor_hit(None, "", resource)
+    hit = floor_hit(None, "", resource, components=scope)
     if hit is not None:
         raise AutoConfigError(f"auto {where}: resource {resource!r} is on the floor ({hit})")
     ops = _ops(raw.get("ops"), where, registry, policy)
@@ -658,16 +786,22 @@ def _floor_block(
     return frozenset(ops), tuple(patterns)
 
 
-def _model_block(raw: Any, environ: Mapping[str, str]) -> ModelSpec | None:
+def _model_block(raw: Any, environ: Mapping[str, str]) -> ModelSpec:
     """The model endpoint: NAMES of env variables, validated in full.
 
-    A present block with BOTH endpoint variables unset means the model is
-    OFF (classes clear on the deterministic conditions alone). Exactly
-    one of url/name set is a half-configured endpoint and refuses the
-    boot: it would read as configured and fail every request.
+    Whenever the lane is on the model spec is present: no ``model`` key
+    (or no block) gives the default ``ModelSpec`` with the three default
+    variable names and the default timeout; a model block only overrides
+    the variable names and the timeout. The environment variables are
+    the switch: both endpoint variables unset means the model is OFF
+    (classes clear on the deterministic conditions alone); an owner who
+    wants no model leaves the URL and name variables unset. Exactly one
+    of url/name set is a half-configured endpoint and refuses the boot,
+    block or no block: it would read as configured and fail every
+    request.
     """
     if raw is None:
-        return None
+        raw = {}
     if not isinstance(raw, dict):
         raise AutoConfigError("auto model: must be a mapping")
     _unknown("model", raw, _MODEL_KEYS)
@@ -727,7 +861,12 @@ def from_config(
     """Parse the ``auto:`` block. None = the lane is OFF.
 
     - block absent (None) and ``defaults`` given: the broker's shipped
-      default table, ON (the ruling's shipped default).
+      default table, ON (the ruling's shipped default), with the model
+      set from the environment through ``_model_block(None, env)``: the
+      three default variable names apply whenever the lane is on and no
+      model key is present. The environment variables are the switch; an
+      owner who wants no model leaves the URL and name variables unset.
+      A model block only overrides the variable names and the timeout.
     - block absent and no defaults: OFF (a broker that has not adopted
       the lane, or adopted only the notice).
     - ``auto: off`` / ``auto: false`` / ``enabled: false``: OFF, after the
@@ -754,7 +893,7 @@ def from_config(
         classes = _classes(table, "classes", registry, frozenset(), ())
         if not classes:
             raise AutoConfigError("auto: the default class table is empty; use auto: off")
-        return AutoPolicy(classes=classes)
+        return AutoPolicy(classes=classes, model=_model_block(None, env))
     if block is False or block == "off":
         return None
     if not isinstance(block, dict):
@@ -810,6 +949,12 @@ class AutoLedger:
     def __init__(self) -> None:
         self._clears: dict[str, list[datetime]] = {}
         self._seen: dict[str, set[tuple[str, ...]]] = {}
+        self._decide_lock = asyncio.Lock()
+
+    def decision_lock(self) -> asyncio.Lock:
+        """The per-ledger decision lock: one decision at a time per class
+        table (held by ``decide`` from evaluation through spend)."""
+        return self._decide_lock
 
     def note_cleared(self, class_name: str, key: tuple[str, ...], now: datetime) -> None:
         """An auto-cleared decision: spends budget and burst, and marks
@@ -862,12 +1007,20 @@ class AutoLedger:
             resource, operation = record.get("resource"), record.get("operation")
             if not all(isinstance(v, str) and v for v in (backend, account, resource, operation)):
                 continue
+            components, reason_value, error_type = _normalize_resource(registry, resource, backend)
+            if components is None:
+                detail = reason_value if reason_value is not None else error_type
+                raise ValueError(
+                    "auto ledger replay: executed entry does not normalize"
+                    f" ({detail})"
+                )
             cls = match_class(
                 policy,
                 registry,
                 AutoRequest(
                     backend=backend, account=account, resource=resource, operation=operation
                 ),
+                components=components,
             )
             if cls is None:
                 continue
@@ -876,7 +1029,7 @@ class AutoLedger:
                 raise ValueError("auto ledger replay: executed entry without a timestamp")
             ts = _aware(datetime.fromisoformat(raw_ts))
             reason = record.get("reason")
-            key = resource_key(registry, backend, account, resource)
+            key = (backend, account, *components)
             if isinstance(reason, str) and reason.startswith(AUTO_GRANTED_PREFIX):
                 self.note_cleared(cls.name, key, ts)
             else:
@@ -917,17 +1070,24 @@ def resource_key(
 
 
 def match_class(
-    policy: AutoPolicy | None, registry: PolicyRegistry, request: AutoRequest
+    policy: AutoPolicy | None,
+    registry: PolicyRegistry,
+    request: AutoRequest,
+    *,
+    components: tuple[str, ...] | None = None,
 ) -> AutoClass | None:
     """The first ENABLED class that contains the request (table order), or
     None. Containment is the wall's own: same backend and account, the
     request's normalized resource under the class scope by component-
     prefix, the operation listed. Overlapping classes resolve
     deterministically to the first in the table; the request never
-    chooses. PURE."""
+    chooses. When ``components`` is given it is the already-normalized
+    resource and no normalization is done here; otherwise the registry's
+    normalizer is called (which may raise on a hostile resource). PURE."""
     if policy is None:
         return None
-    components = registry.normalize_resource(request.resource, request.backend)
+    if components is None:
+        components = registry.normalize_resource(request.resource, request.backend)
     if not components:
         return None
     for cls in policy.active_classes():
@@ -982,12 +1142,19 @@ def evaluate(
         return AutoResult(ask, AutoReason.AUTO_OFF)
     if not _well_formed(request):
         return AutoResult(ask, AutoReason.MALFORMED_REQUEST)
-    hit = floor_hit(policy, request.operation, request.resource)
+    components, _reason_value, _error_type = _normalize_resource(
+        registry, request.resource, request.backend
+    )
+    hit = floor_hit(
+        policy, request.operation, request.resource, components=components or ()
+    )
     if hit is not None:
         return AutoResult(ask, AutoReason.FLOOR, error=hit)
+    if components is None:
+        return AutoResult(ask, AutoReason.NORMALIZATION_FAILURE)
     try:
-        cls = match_class(policy, registry, request)
-    except PolicyError:
+        cls = match_class(policy, registry, request, components=components)
+    except Exception:  # noqa: BLE001 - fail closed, never propagate
         return AutoResult(ask, AutoReason.NORMALIZATION_FAILURE)
     if cls is None:
         return AutoResult(ask, AutoReason.OUT_OF_CLASS)
@@ -997,7 +1164,7 @@ def evaluate(
             return AutoResult(ask, AutoReason.CONDITION_FAILED, cls.name)
     if pending_for_account:
         return AutoResult(ask, AutoReason.PENDING_CARD, cls.name)
-    key = resource_key(registry, request.backend, request.account, request.resource)
+    key = (request.backend, request.account, *components)
     if not ledger.has_seen(cls.name, key):
         return AutoResult(ask, AutoReason.FIRST_USE, cls.name)
     if ledger.clears_in(cls.name, now, BURST_WINDOW) >= cls.burst:
@@ -1021,11 +1188,26 @@ QUESTION = (
 )
 
 
+def _bounded_text(text: str, limit: int) -> str:
+    """Bound a string to at most ``limit`` UTF-8 BYTES: every character in
+    Unicode category Cc (control) becomes a single space, the text is
+    encoded as UTF-8, cut to ``limit`` bytes, and decoded with
+    ``errors='ignore'`` so a cut never ends in a partial character. A
+    character that cannot be encoded (a lone surrogate) becomes ``?``:
+    the model state must never raise on agent-supplied text."""
+    cleaned = "".join(
+        " " if unicodedata.category(ch) == "Cc" else ch for ch in text
+    )
+    return cleaned.encode("utf-8", errors="replace")[:limit].decode("utf-8", errors="ignore")
+
+
 def model_state(policy: AutoPolicy, cls: AutoClass, request: AutoRequest) -> dict[str, Any]:
     """Exactly what reaches the model (decision 5), bounded: the class
-    rule, and the request's backend, account, resource, operation, an
-    argument summary cut to MODEL_WINDOW_BYTES, the justification cut to
-    MODEL_JUSTIFICATION_BYTES, and the class name. Nothing else from the
+    rule, and the request's backend, account, resource and operation
+    (each cut to MODEL_FIELD_BYTES UTF-8 bytes), an argument summary cut
+    to MODEL_WINDOW_BYTES UTF-8 bytes, the justification cut to
+    MODEL_JUSTIFICATION_BYTES UTF-8 bytes, and the class name. Control
+    characters become spaces before the cut. Nothing else from the
     request, and never bulk content."""
     return {
         "policy": [
@@ -1035,12 +1217,12 @@ def model_state(policy: AutoPolicy, cls: AutoClass, request: AutoRequest) -> dic
             " destructive or outside what the class description literally covers."
         ],
         "request": {
-            "backend": request.backend,
-            "account": request.account,
-            "resource": request.resource,
-            "operation": request.operation,
-            "arguments": request.arguments[:MODEL_WINDOW_BYTES],
-            "justification": request.justification[:MODEL_JUSTIFICATION_BYTES],
+            "backend": _bounded_text(request.backend, MODEL_FIELD_BYTES),
+            "account": _bounded_text(request.account, MODEL_FIELD_BYTES),
+            "resource": _bounded_text(request.resource, MODEL_FIELD_BYTES),
+            "operation": _bounded_text(request.operation, MODEL_FIELD_BYTES),
+            "arguments": _bounded_text(request.arguments, MODEL_WINDOW_BYTES),
+            "justification": _bounded_text(request.justification, MODEL_JUSTIFICATION_BYTES),
             "class": cls.name,
         },
     }
@@ -1150,6 +1332,8 @@ async def score_request(
         return ModelOutcome(configured=False)
     if url is None or name is None:
         return ModelOutcome(unreachable="half-configured endpoint")
+    if not _MODEL_NAME_RE.match(name):
+        return ModelOutcome(unreachable="invalid model name")
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -1180,12 +1364,20 @@ async def decide(
     *,
     ledger: AutoLedger,
     now: datetime,
-    pending_for_account: bool,
+    pending_for_account: bool | Callable[[], bool],
     environ: Mapping[str, str] | None = None,
     post: PostJson = _post_json,
 ) -> AutoResult:
     """The broker's ONE call at the pending boundary: evaluate, then the
     model stage, then spend.
+
+    Holds the ledger's decision lock for the whole body, so there is ONE
+    decision at a time per class table; parallel requests wait for the
+    model calls ahead of them, and the budget, burst and spend are atomic
+    with the evaluation. ``pending_for_account`` may be a bool or a
+    zero-argument callable; the broker should pass the pending-card fact
+    as a callable that reads its live snapshot, because it is resolved
+    inside the decision (after the lock is taken).
 
     - ASK from the deterministic stage: returned unchanged; the model is
       never consulted outside a class or past a tripped condition.
@@ -1197,41 +1389,57 @@ async def decide(
     - Score below the threshold, or no endpoint: CLEARED, and the clear
       is SPENT here (budget, burst, first use) — a request whose audit
       write or backend call then fails has still consumed budget, the
-      conservative direction.
+      conservative direction. A resource that does not normalize on this
+      second check asks with normalization_failure, nothing spent.
 
     The broker writes the audit entry (``executed`` with
     ``result.audit_fields(policy)``) BEFORE the backend call, exactly as
     a granted execution does.
     """
     env = os.environ if environ is None else environ
-    result = evaluate(
-        policy, registry, request, ledger=ledger, now=now, pending_for_account=pending_for_account
-    )
-    if not result.cleared or policy is None or result.class_name is None:
-        return result
-    cls = next(c for c in policy.active_classes() if c.name == result.class_name)
-    score: float | None = None
-    model: str | None = None
-    if policy.model is not None:
-        outcome = await score_request(policy, cls, request, environ=env, post=post)
-        if outcome.unreachable is not None:
-            return AutoResult(
-                AutoVerdict.ASK, AutoReason.MODEL_UNREACHABLE, cls.name, error=outcome.unreachable
-            )
-        if outcome.malformed is not None:
-            return AutoResult(
-                AutoVerdict.ASK, AutoReason.MODEL_MALFORMED, cls.name, error=outcome.malformed
-            )
-        if outcome.score is not None:
-            score = outcome.score
-            model = outcome.model
-            if score >= policy.threshold:
-                return AutoResult(AutoVerdict.ASK, AutoReason.MODEL_HIGH, cls.name, model, score)
-    ledger.note_cleared(
-        cls.name, resource_key(registry, request.backend, request.account, request.resource), now
-    )
-    ledger.prune(now)
-    return AutoResult(AutoVerdict.CLEARED, AutoReason.CLEARED, cls.name, model, score)
+    async with ledger.decision_lock():
+        pending = (
+            pending_for_account() if callable(pending_for_account) else pending_for_account
+        )
+        result = evaluate(
+            policy, registry, request, ledger=ledger, now=now, pending_for_account=pending
+        )
+        if not result.cleared or policy is None or result.class_name is None:
+            return result
+        cls = next(c for c in policy.active_classes() if c.name == result.class_name)
+        score: float | None = None
+        model: str | None = None
+        if policy.model is not None:
+            outcome = await score_request(policy, cls, request, environ=env, post=post)
+            if outcome.unreachable is not None:
+                return AutoResult(
+                    AutoVerdict.ASK,
+                    AutoReason.MODEL_UNREACHABLE,
+                    cls.name,
+                    error=outcome.unreachable,
+                )
+            if outcome.malformed is not None:
+                return AutoResult(
+                    AutoVerdict.ASK,
+                    AutoReason.MODEL_MALFORMED,
+                    cls.name,
+                    error=outcome.malformed,
+                )
+            if outcome.score is not None:
+                score = outcome.score
+                model = outcome.model
+                if score >= policy.threshold:
+                    return AutoResult(
+                        AutoVerdict.ASK, AutoReason.MODEL_HIGH, cls.name, model, score
+                    )
+        components, _reason_value, _error_type = _normalize_resource(
+            registry, request.resource, request.backend
+        )
+        if components is None:
+            return AutoResult(AutoVerdict.ASK, AutoReason.NORMALIZATION_FAILURE)
+        ledger.note_cleared(cls.name, (request.backend, request.account, *components), now)
+        ledger.prune(now)
+        return AutoResult(AutoVerdict.CLEARED, AutoReason.CLEARED, cls.name, model, score)
 
 
 @dataclass(frozen=True)
@@ -1286,6 +1494,8 @@ __all__ = [
     "FLOOR_OP_TOKENS",
     "FLOOR_RESOURCE_MARKERS",
     "FLOOR_SUMMARY",
+    "MODEL_FIELD_BYTES",
+    "MODEL_JUSTIFICATION_BYTES",
     "MODEL_WINDOW_BYTES",
     "ModelSpec",
     "PROMPT_VERSION",

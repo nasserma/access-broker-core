@@ -759,12 +759,19 @@ def test_auto_score_is_written_as_a_float(tmp_path):
 
 def test_auto_fields_are_chained(tmp_path):
     """Every auto field is inside the record hash: editing one, or adding
-    the group to a human-grant line, is detected."""
+    the group to a human-grant line, is detected. All four fields
+    (auto_class, auto_policy_sha256, auto_model, auto_score) are
+    altered in turn and each altered record fails verification."""
     log = make_log(tmp_path)
-    auto_record(log)
+    auto_record(log, auto_model="clef:27b", auto_score=0.07)
     record(log)
     lines = lines_of(tmp_path)
-    for key, value in (("auto_class", "other"), ("auto_policy_sha256", "b" * 64)):
+    for key, value in (
+        ("auto_class", "other"),
+        ("auto_policy_sha256", "b" * 64),
+        ("auto_model", "other:model"),
+        ("auto_score", 0.99),
+    ):
         rec = json.loads(lines[0])
         rec[key] = value
         (tmp_path / "audit.log").write_text(json.dumps(rec, sort_keys=True) + "\n")
@@ -940,3 +947,66 @@ def test_auto_clear_through_the_real_lane_lands_in_the_chain(tmp_path):
     assert "auto_model" not in rec and "auto_score" not in rec
     assert verify_chain(tmp_path / "audit.log").ok
     assert len(lines_of(tmp_path)) == 1
+
+
+def test_auto_model_without_auto_score_is_refused(tmp_path):
+    log = make_log(tmp_path)
+    with pytest.raises(ValueError, match="without auto_score"):
+        auto_record(log, auto_model="clef:27b")
+    assert not (tmp_path / "audit.log").exists()
+
+
+def test_auto_granted_reason_without_auto_fields_is_refused(tmp_path):
+    log = make_log(tmp_path)
+    with pytest.raises(ValueError, match="without auto fields"):
+        record(log, decision="executed", reason="auto_granted:data_write")
+    assert not (tmp_path / "audit.log").exists()
+
+
+def test_model_scored_auto_clear_lands_in_the_chain(tmp_path):
+    """Finding 10: a low model score goes through decide, then
+    AuditLog.record with result.audit_fields(policy), then verify_chain
+    on the written log."""
+    import asyncio
+
+    from access_broker_core.auto import AutoLedger, AutoRequest, AutoVerdict, decide, from_config
+    from access_broker_core.policy import OperationClass, PolicyRegistry
+
+    def norm(raw, backend):
+        return tuple(p for p in raw.split("/") if p)
+
+    registry = PolicyRegistry({"file.upload": OperationClass.GATED}, frozenset({"webdav"}), norm)
+    env = {"AUTO_MODEL_URL": "http://m", "AUTO_MODEL_NAME": "clef:27b"}
+    policy = from_config(
+        {"classes": [{"name": "data_write", "backend": "webdav", "account": "main",
+                      "resource": "Work", "ops": ["file.upload"]}]},
+        registry,
+        environ=env,
+    )
+    assert policy is not None and policy.model is not None
+    request = AutoRequest("webdav", "main", "Work/report", "file.upload", "j", facts={})
+    ledger = AutoLedger()
+    ledger.note_seen("data_write", ("webdav", "main", "Work", "report"))
+
+    def low(url, body, headers, timeout):
+        return {"answers": {"gate": {"noul": 0.07}}}
+
+    async def run():
+        return await decide(
+            policy, registry, request, ledger=ledger, now=NOW,
+            pending_for_account=False, environ=env, post=low,
+        )
+
+    result = asyncio.run(run())
+    assert result.verdict is AutoVerdict.CLEARED and result.score == 0.07
+    reason, fields = result.audit_fields(policy)
+    log = make_log(tmp_path)
+    log.record(
+        "main", "Work/report", "file.upload", None, "executed", reason,
+        backend="webdav", **fields,
+    )
+    chain = verify_chain(tmp_path / "audit.log")
+    assert chain.ok and chain.lines == 1
+    rec = json.loads(lines_of(tmp_path)[0])
+    assert rec["reason"] == "auto_granted:data_write"
+    assert rec["auto_model"] == "clef:27b" and rec["auto_score"] == 0.07

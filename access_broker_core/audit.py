@@ -291,14 +291,24 @@ def _check_auto_fields(
         raise ValueError(
             "refusing to record auto_score without auto_model: a score must name its model"
         )
+    if auto_model is not None and auto_score is None:
+        raise ValueError(
+            "refusing to record auto_model without auto_score: a model name must carry its score"
+        )
 
 
 def _check_auto_reason(decision, reason, auto_class) -> None:
     """Second half of the auto-field gate (see ``_check_auto_fields``):
     the group rides only an executed entry whose reason names the same
     class. Called by ``record`` with the ALREADY validated class, so
-    the class and the reason cannot disagree."""
+    the class and the reason cannot disagree. An ``auto_granted:``
+    reason with no auto fields at all is refused (it must not read as a
+    machine clear without the group)."""
     if auto_class is None:
+        if isinstance(reason, str) and reason.startswith(AUTO_GRANTED_PREFIX):
+            raise ValueError(
+                f"refusing to record {AUTO_GRANTED_PREFIX} reason {reason!r} without auto fields"
+            )
         return
     if decision != "executed" or not isinstance(reason, str):
         raise ValueError(

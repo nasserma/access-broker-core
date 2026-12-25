@@ -30,7 +30,7 @@ import inspect
 import json
 import re
 import threading
-import time
+import urllib.parse
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
@@ -43,6 +43,7 @@ from access_broker_core.auto import (
     AUTO_GRANTED_PREFIX,
     BURST_WINDOW,
     FLOOR_SUMMARY,
+    MODEL_FIELD_BYTES,
     MODEL_JUSTIFICATION_BYTES,
     MODEL_WINDOW_BYTES,
     PROMPT_VERSION,
@@ -210,10 +211,14 @@ def test_absent_block_without_defaults_is_off():
 
 
 def test_absent_block_adopts_the_default_table_on():
-    policy = from_config(None, REGISTRY, defaults=DEFAULTS)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delenv("AUTO_MODEL_URL", raising=False)
+        mp.delenv("AUTO_MODEL_NAME", raising=False)
+        mp.delenv("AUTO_MODEL_API_KEY", raising=False)
+        policy = from_config(None, REGISTRY, defaults=DEFAULTS)
     assert policy is not None
     assert [c.name for c in policy.active_classes()] == ["data_write"]
-    assert policy.model is None
+    assert policy.model == ModelSpec()
     assert policy.threshold == 0.2
 
 
@@ -782,9 +787,6 @@ def test_score_request_failures_are_unreachable_or_malformed():
     def nonsense(*args: Any) -> Any:  # noqa: ANN001, ARG001
         return {"answers": {"other": {"noul": 0.1}}}
 
-    def slow(*args: Any) -> Any:  # noqa: ANN001, ARG001
-        time.sleep(0.3)
-
     def ok(url: str, body: dict[str, Any], headers: dict[str, str], timeout_s: float) -> Any:
         assert url == "http://m/v1/systemone"
         assert body["model"] == "clef"
@@ -796,8 +798,6 @@ def test_score_request_failures_are_unreachable_or_malformed():
     out = asyncio.run(score_request(policy, cls, req(), environ=environ, post=broken))
     assert out.malformed == "ValueError" and out.unreachable is None
     assert asyncio.run(score_request(policy, cls, req(), environ=environ, post=nonsense)).malformed == "no usable score"
-    timed = asyncio.run(score_request(policy, cls, req(), environ=environ, post=slow))
-    assert timed.unreachable == "TimeoutError"
     scored = asyncio.run(score_request(policy, cls, req(), environ=environ, post=ok))
     assert (scored.score, scored.model, scored.configured) == (0.1, "clef", True)
     # a local endpoint without a key sends no Authorization header
@@ -810,6 +810,33 @@ def test_score_request_failures_are_unreachable_or_malformed():
 
     asyncio.run(score_request(policy, cls, req(), environ=no_key, post=capture))
     assert "Authorization" not in seen[0]
+
+
+def test_score_request_timeout_is_deterministic_without_sleeping():
+    """The timeout arm holds the post stub blocked until the coroutine has
+    returned (no sleep raced against the timeout): the stub signals it
+    entered, the 0.05 s timeout fires while it is blocked, and only after
+    score_request returned TimeoutError does the test release the worker."""
+    policy = make_policy(model=ModelSpec(timeout_seconds=0.05))
+    cls = policy.classes[0]
+    environ = {"AUTO_MODEL_URL": "http://m", "AUTO_MODEL_NAME": "clef"}
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked(*args: Any) -> Any:  # noqa: ANN001, ARG001
+        entered.set()
+        assert release.wait(timeout=5), "the test did not release the stub"
+        return {"answers": {"gate": {"noul": 0.1}}}
+
+    async def run() -> Any:
+        task = asyncio.create_task(score_request(policy, cls, req(), environ=environ, post=blocked))
+        assert await asyncio.to_thread(entered.wait, 5), "the stub never entered"
+        out = await task
+        release.set()
+        return out
+
+    timed = asyncio.run(run())
+    assert timed.unreachable == "TimeoutError" and timed.malformed is None
 
 
 class _Stub(BaseHTTPRequestHandler):
@@ -1094,3 +1121,388 @@ async def test_decide_half_configured_endpoint_at_call_time_asks():
     )
     assert result.reason is AutoReason.MODEL_UNREACHABLE
     assert result.error == "half-configured endpoint"
+
+
+# --- F-AUTO-1 review batch (2026-12-25) ----------------------------------
+
+
+def _decoding_norm(raw: Any, backend: str) -> tuple[str, ...]:
+    if not isinstance(raw, str) or not raw.strip():
+        raise PolicyError(Reason.MALFORMED_RESOURCE)
+    decoded = urllib.parse.unquote(raw)
+    parts = tuple(p for p in decoded.strip().strip("/").split("/") if p)
+    if not parts:
+        raise PolicyError(Reason.EMPTY_RESOURCE)
+    return parts
+
+
+def _plain_norm(raw: Any, backend: str) -> tuple[str, ...]:
+    if not isinstance(raw, str) or not raw.strip():
+        raise PolicyError(Reason.MALFORMED_RESOURCE)
+    parts = tuple(p for p in raw.strip().strip("/").split("/") if p)
+    if not parts:
+        raise PolicyError(Reason.EMPTY_RESOURCE)
+    return parts
+
+
+def _registry_with(normalizer: Any) -> PolicyRegistry:
+    table = {
+        "file.mkdir": OperationClass.GATED,
+        "file.upload": OperationClass.GATED,
+        "file.move": OperationClass.GATED,
+        "file.delete": OperationClass.GATED,
+    }
+    return PolicyRegistry(table, frozenset({"webdav", "s3"}), normalizer)
+
+
+DECODING_REGISTRY = _registry_with(_decoding_norm)
+
+
+def _work_policy() -> AutoPolicy:
+    cls = AutoClass("data_write", "webdav", "main", ("Work",), frozenset({"file.upload"}))
+    return AutoPolicy(classes=(cls,))
+
+
+def test_encoded_floor_asks_after_the_plain_path_was_seen():
+    policy = _work_policy()
+    ledger = AutoLedger()
+    ledger.note_seen(
+        "data_write", resource_key(DECODING_REGISTRY, "webdav", "main", "Work/.env")
+    )
+    for resource in ("Work/.env", "Work/%2Eenv", "Work/%252Eenv"):
+        result = evaluate(
+            policy,
+            DECODING_REGISTRY,
+            req(resource=resource, operation="file.upload"),
+            ledger=ledger,
+            now=NOW,
+            pending_for_account=False,
+        )
+        assert (result.verdict, result.reason) == (AutoVerdict.ASK, AutoReason.FLOOR)
+
+
+def test_owner_resource_regex_matches_the_decoded_form():
+    policy = make_policy(floor_resources=(re.compile(r"^Work/private$"),))
+    assert floor_hit(policy, "file.mkdir", "Work/%70rivate") == "owner deny list (resource)"
+    result = run_evaluate(policy=policy, request=req(resource="Work/%70rivate"))
+    assert result.reason is AutoReason.FLOOR
+
+
+def test_percent_encoded_floor_asks_with_a_non_decoding_normalizer():
+    registry = _registry_with(_plain_norm)
+    policy = _work_policy()
+    ledger = AutoLedger()
+    # the un-decoded component is already seen: without the decode fallback
+    # this request would clear instead of asking
+    ledger.note_seen("data_write", ("webdav", "main", "Work", "%2Eenv"))
+    result = evaluate(
+        policy,
+        registry,
+        req(resource="Work/%2Eenv", operation="file.upload"),
+        ledger=ledger,
+        now=NOW,
+        pending_for_account=False,
+    )
+    assert result.reason is AutoReason.FLOOR
+
+
+def test_class_scope_normalizing_to_a_floor_marker_is_refused_at_parse():
+    with pytest.raises(AutoConfigError, match="floor"):
+        from_config({"classes": [row(resource="Work/%2Eenv")]}, DECODING_REGISTRY, environ={})
+
+
+async def test_decide_parallel_requests_are_serialized_and_budget_holds():
+    cls = AutoClass(
+        "data_write",
+        "webdav",
+        "main",
+        ("Work", "Projects"),
+        frozenset({"file.upload"}),
+        frozenset({AutoCondition.NO_OVERWRITE}),
+        budget=2,
+        burst=2,
+    )
+    policy = AutoPolicy(classes=(cls,), model=ModelSpec())
+    ledger = warmed()
+    environ = {"AUTO_MODEL_URL": "http://m", "AUTO_MODEL_NAME": "clef"}
+    in_flight = 0
+    max_in_flight = 0
+    guard = threading.Lock()
+
+    def post(url: str, body: dict[str, Any], headers: dict[str, str], timeout_s: float) -> Any:
+        nonlocal in_flight, max_in_flight
+        with guard:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        threading.Event().wait(0.02)
+        with guard:
+            in_flight -= 1
+        return {"answers": {"gate": {"noul": 0.1}}}
+
+    results = await asyncio.gather(
+        *[
+            decide(
+                policy,
+                REGISTRY,
+                req(),
+                ledger=ledger,
+                now=NOW,
+                pending_for_account=False,
+                environ=environ,
+                post=post,
+            )
+            for _ in range(6)
+        ]
+    )
+    cleared = [r for r in results if r.cleared]
+    asks = [r for r in results if not r.cleared]
+    assert len(cleared) == 2
+    assert [r.reason for r in asks] == [AutoReason.BURST] * 4
+    assert max_in_flight == 1
+    assert ledger.clears_in("data_write", NOW, auto.BUDGET_WINDOW) == 2
+
+
+async def test_decide_pending_callable_is_read_inside_the_decision_lock():
+    policy = make_policy(model=ModelSpec())
+    ledger = warmed()
+    environ = {"AUTO_MODEL_URL": "http://m", "AUTO_MODEL_NAME": "clef"}
+    state = {"pending": False}
+    lock_states: list[bool] = []
+
+    def pending() -> bool:
+        lock_states.append(ledger.decision_lock().locked())
+        return state["pending"]
+
+    calls: list[int] = []
+
+    def post(url: str, *rest: Any) -> Any:  # noqa: ANN001, ARG001
+        calls.append(1)
+        state["pending"] = True
+        return {"answers": {"gate": {"noul": 0.1}}}
+
+    first, second = await asyncio.gather(
+        decide(
+            policy,
+            REGISTRY,
+            req(),
+            ledger=ledger,
+            now=NOW,
+            pending_for_account=pending,
+            environ=environ,
+            post=post,
+        ),
+        decide(
+            policy,
+            REGISTRY,
+            req(),
+            ledger=ledger,
+            now=NOW,
+            pending_for_account=pending,
+            environ=environ,
+            post=post,
+        ),
+    )
+    assert first.cleared
+    assert second.reason is AutoReason.PENDING_CARD
+    assert len(calls) == 1
+    assert lock_states == [True, True]
+
+
+def test_defaults_only_plus_three_variables_gives_a_configured_model():
+    env = {
+        "AUTO_MODEL_URL": "http://m",
+        "AUTO_MODEL_NAME": "clef",
+        "AUTO_MODEL_API_KEY": "k",
+    }
+    policy = from_config(None, REGISTRY, defaults=DEFAULTS, environ=env)
+    assert policy is not None
+    assert policy.model == ModelSpec()
+    assert policy.is_configured_for_model(env) is True
+
+
+def test_defaults_only_with_no_variables_gives_default_model_and_off_notice():
+    policy = from_config(None, REGISTRY, defaults=DEFAULTS, environ={})
+    assert policy is not None
+    assert policy.model == ModelSpec()
+    n = notice(policy, environ={})
+    assert n is not None and n.model.startswith("off")
+
+
+@pytest.mark.parametrize(
+    "env", [{"AUTO_MODEL_URL": "http://m"}, {"AUTO_MODEL_NAME": "clef"}]
+)
+def test_defaults_only_with_one_endpoint_variable_refuses(env: dict[str, str]):
+    with pytest.raises(AutoConfigError, match="half-configured"):
+        from_config(None, REGISTRY, defaults=DEFAULTS, environ=env)
+    with pytest.raises(AutoConfigError, match="half-configured"):
+        from_config({"classes": [row()]}, REGISTRY, environ=env)
+
+
+class _BrokerReason:
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+
+class _BrokerPolicyError(Exception):
+    """A broker's own normalizer exception: not the core PolicyError."""
+
+    def __init__(self, reason: _BrokerReason) -> None:
+        self.reason = reason
+        super().__init__("broker policy refusal")
+
+
+def _broker_exception() -> Exception:
+    return _BrokerPolicyError(_BrokerReason("normalization_failure"))
+
+
+def _plain_exception() -> Exception:
+    return ValueError("plain failure")
+
+
+@pytest.mark.parametrize(
+    ("make_exc", "detail", "type_name"),
+    [(_broker_exception, "normalization_failure", "_BrokerPolicyError"),
+     (_plain_exception, None, "ValueError")],
+)
+def test_normalizer_failure_never_escapes(
+    make_exc: Any, detail: str | None, type_name: str
+):
+    def boom(raw: Any, backend: str) -> tuple[str, ...]:
+        raise make_exc()
+
+    registry = _registry_with(boom)
+    policy = make_policy()
+    result = evaluate(policy, registry, req(), ledger=AutoLedger(), now=NOW,
+                      pending_for_account=False)
+    assert result.reason is AutoReason.NORMALIZATION_FAILURE
+
+    async def run() -> AutoResult:
+        return await decide(
+            policy, registry, req(), ledger=AutoLedger(), now=NOW,
+            pending_for_account=False, environ={},
+        )
+
+    assert asyncio.run(run()).reason is AutoReason.NORMALIZATION_FAILURE
+
+    ledger = AutoLedger()
+    record = {
+        "decision": "executed",
+        "backend": "webdav",
+        "account": "main",
+        "resource": "Work/Projects/report",
+        "operation": "file.upload",
+        "reason": "ok",
+        "timestamp": NOW.isoformat(),
+    }
+    with pytest.raises(ValueError, match="does not normalize") as replay_err:
+        ledger.replay(policy, registry, [record], NOW)
+    if detail is not None:
+        assert detail in str(replay_err.value)
+
+    with pytest.raises(AutoConfigError, match="normalize") as config_err:
+        from_config({"classes": [row()]}, registry, environ={})
+    assert (detail or type_name) in str(config_err.value)
+
+
+SIBLING_VERBS = (
+    "redact", "redacts", "redacted", "redacting", "redaction",
+    "delegate", "delegates", "delegated", "delegation", "delegations",
+    "share", "shares", "shared", "sharing",
+    "remove", "removes", "removed", "removal",
+    "unlink", "unlinks", "unlinked",
+    "rm",
+    "ban", "bans", "banned",
+    "kick", "kicks", "kicked",
+    "moderate", "moderates", "moderated", "moderation",
+)
+
+
+@pytest.mark.parametrize("token", SIBLING_VERBS)
+def test_every_sibling_verb_is_on_the_floor(token: str):
+    assert floor_hit(None, token, "Work") is not None
+    assert floor_hit(None, f"file.{token}", "Work") is not None
+
+
+@pytest.mark.parametrize("token", ["write", "move"])
+def test_write_and_move_are_not_floored(token: str):
+    assert floor_hit(None, token, "Work") is None
+    assert floor_hit(None, f"file.{token}", "Work") is None
+
+
+def test_floor_summary_names_the_sibling_groups():
+    assert (
+        "redaction, delegation, sharing, removal, unlinking, bans, kicks and moderation"
+        in FLOOR_SUMMARY
+    )
+
+
+def test_bounded_text_cuts_bytes_not_characters_and_replaces_controls():
+    text = "é" * 10  # two UTF-8 bytes per character
+    cut = auto._bounded_text(text, 5)
+    assert len(cut.encode("utf-8")) <= 5
+    assert cut == "é" * 2  # a cut never ends in a partial character
+    assert auto._bounded_text("é", 1) == ""
+    assert auto._bounded_text("a\x00b\nc\td", 100) == "a b c d"
+    # A lone surrogate cannot be encoded as UTF-8: it is replaced, never raised.
+    assert auto._bounded_text("abc\ud800def", 100) == "abc?def"
+
+
+async def test_decide_with_a_lone_surrogate_in_the_text_asks_never_raises():
+    """Agent-supplied text that cannot be encoded as UTF-8 (a lone
+    surrogate, which JSON accepts) must not escape the model stage as
+    UnicodeEncodeError: it asks like any other failed model call."""
+    ledger = warmed()
+    for field in ("arguments", "justification"):
+        result = await run_decide(
+            policy=make_policy(model=ModelSpec()),
+            request=req(**{field: "abc\ud800def"}),
+            ledger=ledger,
+            environ={"AUTO_MODEL_URL": "http://m", "AUTO_MODEL_NAME": "unit-model"},
+            post=never_post,
+        )
+        assert result.verdict is AutoVerdict.ASK
+        assert result.reason is AutoReason.MODEL_UNREACHABLE, field
+    assert ledger.clears_in("data_write", NOW, auto.BUDGET_WINDOW) == 0
+
+
+def test_model_state_bounds_every_field_in_bytes():
+    cls = make_policy().classes[0]
+    long_two_byte = "é" * 2000
+    request = req(
+        backend=long_two_byte,
+        account=long_two_byte,
+        resource=long_two_byte,
+        operation=long_two_byte,
+        justification=long_two_byte,
+        arguments=long_two_byte,
+    )
+    state = auto.model_state(make_policy(), cls, request)["request"]
+    for field in ("backend", "account", "resource", "operation"):
+        assert len(state[field].encode("utf-8")) <= MODEL_FIELD_BYTES
+        assert "\ufffd" not in state[field]
+    assert len(state["arguments"].encode("utf-8")) <= MODEL_WINDOW_BYTES
+    assert len(state["justification"].encode("utf-8")) <= MODEL_JUSTIFICATION_BYTES
+    assert "\ufffd" not in state["arguments"] and "\ufffd" not in state["justification"]
+
+
+async def test_decide_invalid_model_name_asks_and_spends_nothing():
+    ledger = warmed()
+    result = await run_decide(
+        policy=make_policy(model=ModelSpec()),
+        ledger=ledger,
+        environ={"AUTO_MODEL_URL": "http://m", "AUTO_MODEL_NAME": "bad\nname"},
+        post=never_post,
+    )
+    assert result.reason is AutoReason.MODEL_UNREACHABLE
+    assert result.error == "invalid model name"
+    assert ledger.clears_in("data_write", NOW, auto.BUDGET_WINDOW) == 0
+
+
+def test_prune_drops_an_expired_entry_and_keeps_one_inside_the_window():
+    ledger = AutoLedger()
+    key = ("webdav", "main", "Work", "a")
+    ledger.note_cleared("data_write", key, NOW - auto.BUDGET_WINDOW - timedelta(seconds=1))
+    ledger.note_cleared("data_write", key, NOW - timedelta(hours=1))
+    assert ledger.clears_in("data_write", NOW, timedelta(days=2)) == 2
+    ledger.prune(NOW)
+    assert ledger.clears_in("data_write", NOW, timedelta(days=2)) == 1
